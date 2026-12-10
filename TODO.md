@@ -39,6 +39,26 @@ A button on each task that posts a sample alert from that task to Discord, so I 
 preview exactly what its messages look like (and check its webhook) without waiting
 for a real restock.
 
+### [ ] Update button (install the newest GitHub release)
+
+The app checks GitHub for a newer release, shows "Update available" with what changed,
+and one click downloads and installs it, then restarts. My tasks, settings, webhook and
+everything else in `data/` are never touched.
+
+Notes for when we build it:
+
+- Needs proper releases: tag each version on GitHub (e.g. `v1.1.0`) with release notes,
+  and bump `__version__` in `monitorapp/__init__.py` to match. The app compares that
+  with GitHub's latest release (the repo is public, so no token is needed).
+- Check on start and once a day; a Settings switch to turn the check off.
+- Install: download the release zip, replace the app files, keep `data/` and `.venv`,
+  then restart. `run.bat` already reinstalls packages when `requirements.txt` changes.
+- Only download from github.com over HTTPS, and leave everything unchanged if the
+  download or unzip fails partway.
+- With the `.exe` (above), Windows won't let a running exe replace itself, so it needs a
+  small helper that swaps the file after the app quits.
+- If the folder is a `git clone`, a `git pull` does the same job.
+
 ## Ideas to consider
 
 Suggestions that came up while building the app; delete any you don't want.
