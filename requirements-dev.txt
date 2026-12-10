@@ -1,0 +1,3 @@
+# For running the tests: py -m pip install -r requirements-dev.txt
+-r requirements.txt
+pytest>=7

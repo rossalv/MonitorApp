@@ -1,0 +1,9 @@
+# MonitorApp runs on Python 3.10+ with only the standard library; these are extras.
+
+# Recommended: makes requests look like real Chrome (TLS/HTTP2 fingerprint), so stores
+# such as Shopify rate-limit (HTTP 429) far less often. Without it the app still runs.
+curl_cffi>=0.10
+
+# Optional, not installed by default: pywebview shows the app in a native window
+# instead of an Edge/Chrome app window. On Windows it needs pythonnet, which can fail
+# to install on brand-new Python versions. To try it: py -m pip install pywebview

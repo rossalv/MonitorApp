@@ -11,6 +11,7 @@ from __future__ import annotations
 import gzip
 import http.cookiejar
 import json as _json
+import re
 import socket
 import ssl
 import time
@@ -242,9 +243,7 @@ class HttpClient:
             raw, status, rh, final = exc.read(), exc.code, dict(exc.headers or {}), url
         except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, ssl.SSLError,
                 OSError) as exc:
-            reason = getattr(exc, "reason", exc)
-            via = f" via proxy {proxy.masked}" if proxy else ""
-            raise NetworkError(f"{type(reason).__name__}: {reason}{via}") from None
+            raise NetworkError(_describe_os_error(getattr(exc, "reason", exc), url, proxy)) from None
         elapsed = int((time.perf_counter() - start) * 1000)
         return Response(status, rh, _decompress(raw, rh), final, elapsed, proxy)
 
@@ -264,9 +263,52 @@ def _decompress(raw: bytes, headers: dict[str, str]) -> bytes:
     return raw
 
 
+# Plain-English text for the curl errors people actually hit.
+_CURL_CODES = {
+    5: "Couldn't find the proxy's address",
+    6: "Couldn't find the site's address (DNS)",
+    7: "Couldn't connect",
+    16: "HTTP/2 connection error",
+    18: "The connection closed before the page finished",
+    28: "Timed out",
+    35: "Secure connection (TLS) failed",
+    47: "Too many redirects",
+    52: "The server sent nothing back",
+    55: "Connection dropped while sending",
+    56: "Connection dropped",
+    60: "The site's certificate isn't trusted",
+    97: "Proxy refused the connection (check its login)",
+}
+
+
+def _via(proxy: Proxy | None) -> str:
+    return f" via proxy {proxy.masked}" if proxy else ""
+
+
 def _describe_curl_error(exc: Exception, proxy: Proxy | None) -> str:
-    msg = str(exc).split(" See https://curl.se")[0].strip()
-    via = f" via proxy {proxy.masked}" if proxy else ""
-    if proxy is not None:
-        msg = msg.replace(proxy.password, "***") if proxy.password else msg
-    return f"{msg[:220]}{via}"
+    raw = str(exc)
+    if proxy is not None and proxy.password:
+        raw = raw.replace(proxy.password, "***")
+    m = re.search(r"curl: \((\d+)\)", raw)
+    if m and int(m.group(1)) in _CURL_CODES:
+        return f"{_CURL_CODES[int(m.group(1))]}{_via(proxy)} (curl error {m.group(1)})"
+    detail = raw.split(" See https://curl.se")[0].replace("Failed to perform, ", "").strip()
+    return f"{detail[:200]}{_via(proxy)}"
+
+
+def _describe_os_error(reason: object, url: str, proxy: Proxy | None) -> str:
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        text = "Timed out"
+    elif isinstance(reason, ConnectionRefusedError):
+        text = "Couldn't connect (connection refused)"
+    elif isinstance(reason, socket.gaierror):
+        text = "Couldn't find the proxy's address" if proxy else "Couldn't find the site's address (DNS)"
+    elif isinstance(reason, ConnectionResetError):
+        text = "Connection dropped"
+    elif isinstance(reason, ssl.SSLError):
+        text = f"Secure connection (TLS) failed: {getattr(reason, 'reason', None) or reason}"
+    else:
+        text = f"{type(reason).__name__}: {reason}"
+        if proxy is not None and proxy.password:
+            text = text.replace(proxy.password, "***")
+    return f"{text}{_via(proxy)}"
