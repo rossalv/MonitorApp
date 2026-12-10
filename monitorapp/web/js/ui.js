@@ -59,6 +59,31 @@ export function append(el, children) {
   return el;
 }
 
+/** Like el.replaceChildren(), but flattens arrays and skips null/false like h(). */
+export function replaceContent(el, ...children) {
+  el.replaceChildren();
+  return append(el, children);
+}
+
+/**
+ * Text with long unbroken values (URLs, paths, proxy addresses) made to wrap at sensible
+ * points: a break opportunity after / . ? & = : _ - instead of anywhere mid-word.
+ */
+export function breakable(text) {
+  const out = [];
+  for (const part of String(text ?? '').split(/(\s+)/)) {
+    if (part.length < 24) {
+      out.push(part);
+      continue;
+    }
+    part.split(/(?<=[/.?&=:_-])/).forEach((piece, i) => {
+      if (i) out.push(document.createElement('wbr'));
+      out.push(piece);
+    });
+  }
+  return out;
+}
+
 /** Set text only when it changed (keeps selection and avoids layout work). */
 export function setText(el, text) {
   const value = text == null ? '' : String(text);
@@ -72,6 +97,17 @@ export function setTip(el, text) {
   } else if ('tip' in el.dataset) {
     delete el.dataset.tip;
   }
+}
+
+/**
+ * Name an icon-only control: aria-label for screen readers, plus a title and the
+ * styled tooltip for everyone else (the tooltip hides the native title while it shows).
+ */
+export function setLabel(el, label) {
+  el.setAttribute('aria-label', label);
+  if ('tipTitle' in el.dataset) el.dataset.tipTitle = label; // its title is lifted while hovered
+  else el.title = label;
+  setTip(el, label);
 }
 
 let uidCount = 0;
@@ -92,11 +128,10 @@ export function debounce(fn, wait = 200) {
 // Small building blocks
 // --------------------------------------------------------------------------------
 
-export function iconButton(name, label, onclick, { className = '', size = 16, tip = true } = {}) {
-  return h('button', {
-    type: 'button', class: ['icon-btn', className], 'aria-label': label, onclick,
-    dataset: tip ? { tip: label } : undefined,
-  }, icon(name, { size }));
+export function iconButton(name, label, onclick, { className = '', size = 16 } = {}) {
+  const button = h('button', { type: 'button', class: ['icon-btn', className], onclick }, icon(name, { size }));
+  setLabel(button, label);
+  return button;
 }
 
 /**
@@ -116,7 +151,7 @@ export function segmented({ options, value, onchange, label = '', size = 'md', i
   const buttons = options.map((opt) => {
     const btn = h('button', {
       type: 'button', role: 'radio', class: 'segment', dataset: { value: opt.value },
-      'aria-label': iconOnly ? opt.label : null, 'data-tip': iconOnly ? opt.label : null,
+      'aria-label': iconOnly ? opt.label : null, 'data-tip': iconOnly ? opt.label : null, title: iconOnly ? opt.label : null,
       onclick: () => {
         if (el.dataset.value === opt.value) return;
         el.setValue(opt.value);
@@ -288,7 +323,7 @@ export function toast(message, { type = 'success', title = '', timeout, key = ''
   const el = h('div', { class: ['toast', `toast-${type}`], role: type === 'error' ? 'alert' : 'status' },
     h('span', { class: 'toast-icon' }, icon(TOAST_ICONS[type] || 'info', { size: 17 })),
     h('div', { class: 'toast-text' }, title ? h('strong', { class: 'toast-title' }, title) : null, h('span', null, message)),
-    iconButton('x', 'Dismiss', () => handle.dismiss(), { className: 'toast-close', size: 14, tip: false }));
+    iconButton('x', 'Dismiss', () => handle.dismiss(), { className: 'toast-close', size: 14 }));
   let timer = 0;
   const handle = {
     el,
@@ -315,7 +350,7 @@ export function toast(message, { type = 'success', title = '', timeout, key = ''
 }
 
 // --------------------------------------------------------------------------------
-// Layers: modals and the drawer. Esc closes the top one; Tab stays inside a modal.
+// Layers: modals and the drawer. Esc closes the top one; Tab stays inside the top one.
 // --------------------------------------------------------------------------------
 
 const layers = [];
@@ -340,15 +375,18 @@ function onLayerKeydown(event) {
   if (event.key === 'Escape' && !event.defaultPrevented) {
     event.preventDefault();
     top.close();
-  } else if (event.key === 'Tab' && top.kind === 'modal') {
+  } else if (event.key === 'Tab') {
     const items = focusables(top.el);
     if (!items.length) return;
     const first = items[0];
     const last = items[items.length - 1];
-    if (event.shiftKey && (document.activeElement === first || !top.el.contains(document.activeElement))) {
+    const active = document.activeElement;
+    // The drawer itself holds focus right after it opens; it counts as outside its items.
+    const inside = active !== top.el && top.el.contains(active);
+    if (event.shiftKey && (active === first || !inside)) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && (document.activeElement === last || !top.el.contains(document.activeElement))) {
+    } else if (!event.shiftKey && (active === last || !inside)) {
       event.preventDefault();
       first.focus();
     }
@@ -372,7 +410,7 @@ export function openModal({ title = '', subtitle = '', size = 'md', className = 
   const header = h('header', { class: 'modal-header' },
     lead,
     h('div', { class: 'modal-heading' }, titleEl, subtitleEl),
-    iconButton('x', 'Close', () => layer.close(), { className: 'modal-close', tip: false }));
+    iconButton('x', 'Close', () => layer.close(), { className: 'modal-close' }));
   const body = h('div', { class: 'modal-body' });
   const footer = h('footer', { class: 'modal-footer', hidden: true });
   const el = h('div', {
@@ -419,6 +457,8 @@ export function openModal({ title = '', subtitle = '', size = 'md', className = 
 /** Focus the first field (or the given element) of a modal once it is visible. */
 export function focusInside(root, preferred = null) {
   setTimeout(() => {
+    // The dialog may already be closed again (Esc right after opening).
+    if (!layers.some((layer) => layer.el === root || layer.el.contains(root))) return;
     const target = preferred || root.querySelector('[autofocus]') || focusables(root.querySelector('.modal-body') || root)[0];
     target?.focus({ preventScroll: true });
   }, 40);
@@ -443,7 +483,7 @@ export function confirmDialog({ title, message, confirmLabel = 'Confirm', cancel
 export function openDrawer({ className = '', label = 'Details', onClose = null } = {}) {
   for (const layer of [...layers]) if (layer.kind === 'drawer') layer.close();
   const returnFocus = document.activeElement;
-  const el = h('aside', { class: ['drawer', className], role: 'dialog', 'aria-label': label, tabindex: '-1' });
+  const el = h('aside', { class: ['drawer', className], role: 'dialog', 'aria-modal': 'true', 'aria-label': label, tabindex: '-1' });
   const scrim = h('div', { class: 'drawer-scrim', onclick: () => layer.close() });
   let closed = false;
   const layer = {
@@ -517,8 +557,29 @@ function initTooltips() {
     tip.classList.remove('is-visible');
   };
 
+  // Controls with both a title and a tooltip would show two tooltips on hover, so
+  // the title is lifted off while the pointer is over the control and put back after.
+  let hovered = null;
+  const liftTitle = (el) => {
+    if (el && el.hasAttribute('title')) {
+      el.dataset.tipTitle = el.title;
+      el.removeAttribute('title');
+    }
+  };
+  const restoreTitle = (el) => {
+    if (el && 'tipTitle' in el.dataset) {
+      el.title = el.dataset.tipTitle;
+      delete el.dataset.tipTitle;
+    }
+  };
+
   document.addEventListener('pointerover', (event) => {
     const el = event.target.closest?.('[data-tip]');
+    if (el !== hovered) {
+      restoreTitle(hovered);
+      liftTitle(el);
+      hovered = el;
+    }
     if (el === target) return;
     clearTimeout(timer);
     if (!el) {
@@ -528,6 +589,11 @@ function initTooltips() {
     const wasVisible = Boolean(target);
     target = null;
     timer = setTimeout(() => show(el), wasVisible ? 0 : 280);
+  });
+  document.documentElement.addEventListener('pointerleave', () => {
+    restoreTitle(hovered);
+    hovered = null;
+    hide();
   });
   document.addEventListener('focusin', (event) => {
     const el = event.target.closest?.('[data-tip]');

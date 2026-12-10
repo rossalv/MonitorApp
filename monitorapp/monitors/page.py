@@ -28,16 +28,20 @@ EXCERPT_LINES = 8          # changed lines shown in one alert
 EXCERPT_LINE_LIMIT = 160   # one changed line in the excerpt
 SAVED_TEXT_LIMIT = 100_000  # page text kept in the saved state to describe the next change
 
+# A tag's attributes; quoted values may contain ">" (e.g. x-show="count > 0"). The lookahead
+# keeps broken markup (a "<tag" with no ">" after it) from making the search quadratic.
+_ATTRS = r"""(?=[^>]*>)(?:[^>"']|"[^"]*"|'[^']*')*"""
 # Elements whose content is never shown (or not part of the page body).
 _HIDDEN_RE = re.compile(
-    r"<(head|script|style|noscript|template|svg|iframe|object)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+    rf"<(head|script|style|noscript|template|svg|iframe|object)\b{_ATTRS}>.*?</\1\s*>", re.I | re.S)
 _COMMENT_RE = re.compile(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>", re.S)
 # Tags that start a new line on screen; any other tag is removed without a gap.
 _BREAK_RE = re.compile(
     r"<(?:br|hr|/?(?:p|div|li|ul|ol|dl|dt|dd|h[1-6]|tr|td|th|table|thead|tbody|tfoot|caption|section|article"
     r"|header|footer|main|nav|aside|form|fieldset|legend|figure|figcaption|blockquote|pre|address|details"
-    r"|summary|button|option|label|select|textarea))\b[^>]*>", re.I)
-_TAG_RE = re.compile(r"<[^>]*>")
+    rf"|summary|button|option|label|select|textarea))\b{_ATTRS}>", re.I)
+# Like a browser, "<" only starts a tag before a letter, "/", "!" or "?": "under < $50" is text.
+_TAG_RE = re.compile(rf"</?[a-zA-Z]{_ATTRS}>|</?[a-zA-Z][^>]*>|<[!?][^>]*>")
 _TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.I | re.S)
 _META_RE = re.compile(r"<meta\b[^>]*>", re.I)
 _ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""")
@@ -229,7 +233,8 @@ class PageMonitor(BaseMonitor):
 
     def _check_changes(self, page: Page) -> None:
         digest = hashlib.sha256("\n".join(page.lines).encode("utf-8")).hexdigest()
-        self.ctx.set_status(f"Watching {len(page.lines):,} lines of text")
+        count = len(page.lines)
+        self.ctx.set_status(f"Watching {count:,} line{'' if count == 1 else 's'} of text")
         old_digest, old_lines = self.state.get("hash"), self.state.get("lines")
         if digest == old_digest:
             return

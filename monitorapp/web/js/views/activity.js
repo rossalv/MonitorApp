@@ -2,7 +2,7 @@
 
 import { api } from '../api.js';
 import { alertKey, store } from '../store.js';
-import { confirmDialog, emptyState, h, pageHeader, relTime, setTip, toast, typeBadge, withBusy } from '../ui.js';
+import { confirmDialog, emptyState, h, pageHeader, relTime, replaceContent, setTip, toast, typeBadge, withBusy } from '../ui.js';
 import { fmtNumber, intToHex, safeColor, safeImageUrl, safeUrl } from '../format.js';
 import { icon } from '../icons.js';
 import { art } from '../art.js';
@@ -89,7 +89,7 @@ export function createActivityView({ isActive }) {
     if (force || typeSelect.dataset.key !== typeKey) {
       typeSelect.dataset.key = typeKey;
       const current = filters.type;
-      typeSelect.replaceChildren(h('option', { value: 'all' }, 'All stores'),
+      replaceContent(typeSelect, h('option', { value: 'all' }, 'All stores'),
         [...types].map((t) => h('option', { value: t }, store.type(t)?.name || store.alerts.find((a) => a.type === t)?.type_name || t)));
       typeSelect.value = types.has(current) ? current : 'all';
       filters.type = typeSelect.value;
@@ -199,10 +199,18 @@ function alertCard(alert) {
     ? h('a', { class: 'alert-title', href, target: '_blank', rel: 'noopener noreferrer' }, h('span', null, alert.title || 'Untitled'), icon('external-link', { size: 13, className: 'alert-title-icon' }))
     : h('span', { class: 'alert-title' }, alert.title || 'Untitled');
 
+  const storeName = alert.store || type.name;
+  // Default task names start with the store or type ("Rockstar Store · store.rockstargames.com"):
+  // drop what the line already says instead of repeating it.
+  let taskLabel = String(alert.task_name || '').trim();
+  for (const prefix of [storeName, type.name]) {
+    if (prefix && taskLabel.startsWith(`${prefix} · `)) taskLabel = taskLabel.slice(prefix.length + 3);
+  }
+  if (taskLabel === storeName) taskLabel = '';
   const meta = h('div', { class: 'alert-meta' },
     typeBadge(type, 'sm'),
-    h('span', { class: 'alert-store' }, alert.store || type.name),
-    alert.task_name ? [h('span', { class: 'dot-sep', 'aria-hidden': 'true' }, '·'), h('span', { class: 'alert-task' }, alert.task_name)] : null,
+    h('span', { class: 'alert-store' }, storeName),
+    taskLabel ? [h('span', { class: 'dot-sep', 'aria-hidden': 'true' }, '·'), h('span', { class: 'alert-task' }, taskLabel)] : null,
     h('span', { class: 'dot-sep', 'aria-hidden': 'true' }, '·'),
     relTime(alert.ts));
 

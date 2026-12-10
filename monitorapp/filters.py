@@ -11,6 +11,7 @@ A term without a sign counts as ``+``. Empty keywords match everything.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 
@@ -55,4 +56,10 @@ class KeywordFilter:
 
     @staticmethod
     def _term_hit(alts: list[list[str]], hay: str) -> bool:
-        return any(all(word in hay for word in words) for words in alts)
+        return any(all(_word_re(word).search(hay) for word in words) for words in alts)
+
+
+@functools.lru_cache(maxsize=1024)
+def _word_re(word: str) -> re.Pattern:
+    """``word`` at the start of a word: "dunk" matches "dunks", "low" not "yellow"."""
+    return re.compile(r"(?<![^\W_])" + re.escape(word))

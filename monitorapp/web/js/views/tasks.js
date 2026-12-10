@@ -4,7 +4,7 @@
 import { api } from '../api.js';
 import { store } from '../store.js';
 import {
-  emptyState, h, iconButton, pageHeader, relTime, setRelTime, setStatusPill, setText, setTip, statusPill,
+  emptyState, h, iconButton, pageHeader, relTime, setLabel, setRelTime, setStatusPill, setText, setTip, statusPill,
   toast, typeBadge, withBusy,
 } from '../ui.js';
 import { fmtDuration, fmtNumber, isToday, plural, safeColor } from '../format.js';
@@ -171,7 +171,7 @@ export function createTasksView() {
 
     setStatusPill(refs.pill, task.status);
     const isError = task.status === 'error';
-    setTip(refs.pill, isError || task.last_error ? task.last_error : '');
+    setTip(refs.pill, isError || isRetrying(task) ? task.last_error : '');
     const line = statusLine(task);
     setText(refs.statusText, line);
     refs.statusText.classList.toggle('is-error', isError);
@@ -197,9 +197,7 @@ export function createTasksView() {
       refs.state.running = running;
       refs.toggle.replaceChildren(icon(running ? 'stop' : 'play', { size: 15 }));
       refs.toggle.classList.toggle('is-running', running);
-      const label = running ? 'Stop' : 'Start';
-      refs.toggle.setAttribute('aria-label', label);
-      refs.toggle.dataset.tip = label;
+      setLabel(refs.toggle, running ? 'Stop' : 'Start');
     }
   }
 
@@ -321,27 +319,55 @@ export function createTasksView() {
 }
 
 function actionButton(iconName, label, action = iconName, className = '') {
-  return h('button', {
-    type: 'button', class: ['icon-btn', className], 'aria-label': label, dataset: { tip: label, action },
-  }, icon(iconName, { size: 15 }));
+  const button = h('button', { type: 'button', class: ['icon-btn', className], dataset: { action } }, icon(iconName, { size: 15 }));
+  setLabel(button, label);
+  return button;
 }
 
 /**
  * The muted line under a task's name: its target (unless the name already says it)
- * and, for types with a keywords field, what it filters on.
+ * and what it watches for: the keywords, or for types without them (Website) the
+ * main choices and text of its form, e.g. "Text appears · “Add to cart”".
  */
 function subtitle(task) {
   const parts = [];
   if (task.target && !task.name.includes(task.target)) parts.push(task.target);
   else if (!task.name.includes(task.type_name)) parts.push(task.type_name);
-  const keywordField = store.type(task.type)?.fields?.find((f) => f.kind === 'keywords');
-  if (keywordField) parts.push(String(task.config?.[keywordField.key] ?? '').trim() || 'All products');
+  parts.push(...watchSummary(task));
   return parts.join(' · ') || task.type_name;
+}
+
+function watchSummary(task) {
+  const fields = store.type(task.type)?.fields || [];
+  const config = task.config || {};
+  const keywordField = fields.find((f) => f.kind === 'keywords');
+  if (keywordField) return [String(config[keywordField.key] ?? '').trim() || 'All products'];
+  const out = [];
+  for (const field of fields) {
+    if (field.advanced) continue;
+    const value = config[field.key];
+    if (field.kind === 'select') {
+      const option = (field.options || []).find((o) => String(o.value) === String(value));
+      if (option) out.push(option.label);
+      // "Page changes" ignores the text to look for, so don't show a leftover one.
+      if (value === 'changes') break;
+    } else if (field.kind === 'text' && String(value ?? '').trim()) {
+      out.push(`“${String(value).trim()}”`);
+    }
+  }
+  return out;
+}
+
+/** A check failed since the last good one, but not often enough yet to count as an error. */
+function isRetrying(task) {
+  return (task.status === 'starting' || task.status === 'running') && Boolean(task.last_error)
+    && (task.last_error_at || 0) > (task.last_check || 0);
 }
 
 /** The muted line under the status pill. */
 function statusLine(task) {
   if (task.status === 'error') return task.last_error || 'Something went wrong';
+  if (isRetrying(task)) return `Retrying · ${task.last_error}`;
   if (task.status === 'starting') return task.status_text || 'Connecting…';
   if (task.status === 'stopping') return 'Finishing the current check…';
   if (task.status === 'running') return task.status_text || `${plural(task.checks, 'check')} so far`;
@@ -393,7 +419,7 @@ function createStats() {
     const bad = tasks.filter((t) => t.status === 'error').length;
     setText(issues.value, fmtNumber(bad));
     issues.el.classList.toggle('is-alarm', bad > 0);
-    setText(issues.sub, bad ? `${plural(bad, 'task')} keep failing` : 'Everything looks good');
+    setText(issues.sub, bad ? `${plural(bad, 'task')} ${bad === 1 ? 'keeps' : 'keep'} failing` : 'Everything looks good');
   }
   return { el, update };
 }

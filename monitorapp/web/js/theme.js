@@ -6,6 +6,7 @@ const root = document.documentElement;
 const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
 
 let preference = root.dataset.themePref || 'system';
+const listeners = new Set();
 
 function resolved() {
   if (preference === 'light' || preference === 'dark') return preference;
@@ -25,7 +26,14 @@ export function themePreference() {
   return preference;
 }
 
+/** Call fn(preference) whenever the theme choice changes (both theme switches use it). */
+export function onThemeChange(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
 export function applyTheme(pref) {
+  const previous = preference;
   preference = ['light', 'dark'].includes(pref) ? pref : 'system';
   root.dataset.themePref = preference;
   try {
@@ -34,6 +42,7 @@ export function applyTheme(pref) {
     // storage disabled: the server copy still applies on the next load
   }
   paint();
+  if (preference !== previous) for (const fn of listeners) fn(preference);
 }
 
 systemDark.addEventListener('change', () => {

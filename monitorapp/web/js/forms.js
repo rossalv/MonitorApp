@@ -3,7 +3,7 @@
 //
 // Field kinds: text | url | textarea | number | toggle | select | keywords | password
 
-import { h, setTip, switchControl, uid } from './ui.js';
+import { h, setLabel, switchControl, uid } from './ui.js';
 import { icon } from './icons.js';
 import { countLines, plural } from './format.js';
 
@@ -13,35 +13,55 @@ const KEYWORD_HINTS = [
   { label: 'a|b', insert: '|', tip: 'Either word matches, e.g. jordan|yeezy', inline: true },
 ];
 
+// Plugin help text spells out syntax such as +word, -word, a|b or /a/path. Those tokens
+// are shown as code so they never break across lines (a lone "-" at a line end reads
+// as a dash, not as part of "-word").
+const HELP_TOKEN = /(^|[\s(“"'])([+-][\p{L}\p{N}_]+|[\p{L}\p{N}_]+(?:\|[\p{L}\p{N}_]+)+|\/[\w-]+(?:\/[\w.-]+)+)(?=$|[\s,.;:)”"'])/gu;
+
+export function helpText(text) {
+  const source = String(text || '');
+  const out = [];
+  let last = 0;
+  for (const match of source.matchAll(HELP_TOKEN)) {
+    const start = match.index + match[1].length;
+    if (start > last) out.push(source.slice(last, start));
+    out.push(h('code', { class: 'help-code' }, match[2]));
+    last = start + match[2].length;
+  }
+  if (last < source.length) out.push(source.slice(last));
+  return out;
+}
+
 /**
  * A labelled field wrapper: label, control, help, error message.
  * Returns {el, setError(msg)} so callers can build custom fields that look the same.
  */
 export function fieldShell({ id, label, required = false, help = '', control, extra = null, labelAside = null }) {
   const errorEl = h('div', { class: 'field-error', id: `${id}-error`, role: 'alert', hidden: true });
+  const helpId = help ? `${id}-help` : '';
   const el = h('div', { class: 'field' },
     h('div', { class: 'field-label-row' },
       h('label', { class: 'field-label', for: id }, label, required ? h('span', { class: 'field-required', 'aria-hidden': 'true' }, '*') : null),
       labelAside),
     control,
     extra,
-    help ? h('div', { class: 'field-help' }, help) : null,
+    help ? h('div', { class: 'field-help', id: helpId }, typeof help === 'string' ? helpText(help) : help) : null,
     errorEl);
+  const input = () => el.querySelector(`#${CSS.escape(id)}`);
+  if (helpId) input()?.setAttribute('aria-describedby', helpId);
   return {
     el,
     setError(message) {
       el.classList.toggle('has-error', Boolean(message));
       errorEl.textContent = message || '';
       errorEl.hidden = !message;
-      const input = el.querySelector(`#${CSS.escape(id)}`);
-      if (input) {
-        if (message) {
-          input.setAttribute('aria-invalid', 'true');
-          input.setAttribute('aria-describedby', errorEl.id);
-        } else {
-          input.removeAttribute('aria-invalid');
-          input.removeAttribute('aria-describedby');
-        }
+      const target = input();
+      if (target) {
+        if (message) target.setAttribute('aria-invalid', 'true');
+        else target.removeAttribute('aria-invalid');
+        const described = [helpId, message ? errorEl.id : ''].filter(Boolean).join(' ');
+        if (described) target.setAttribute('aria-describedby', described);
+        else target.removeAttribute('aria-describedby');
       }
     },
   };
@@ -100,14 +120,13 @@ export function renderField(field, value, { editing = false, onInput = null } = 
   } else if (field.kind === 'password') {
     input = h('input', { ...common, type: 'password', spellcheck: 'false' });
     input.value = initial == null ? '' : String(initial);
-    const reveal = h('button', { type: 'button', class: 'input-reveal', 'aria-label': 'Show', dataset: { tip: 'Show' } }, icon('eye', { size: 15 }));
+    const reveal = h('button', { type: 'button', class: 'input-reveal' }, icon('eye', { size: 15 }));
+    setLabel(reveal, 'Show');
     reveal.addEventListener('click', () => {
       const hidden = input.type === 'password';
       input.type = hidden ? 'text' : 'password';
       reveal.replaceChildren(icon(hidden ? 'eye-off' : 'eye', { size: 15 }));
-      const label = hidden ? 'Hide' : 'Show';
-      reveal.setAttribute('aria-label', label);
-      setTip(reveal, label);
+      setLabel(reveal, hidden ? 'Hide' : 'Show');
     });
     input = h('div', { class: 'input-affix has-suffix-button' }, input, reveal);
     get = () => input.querySelector('input').value;
@@ -135,7 +154,7 @@ function renderToggle(field, id, initial, changed) {
   const el = h('label', { class: ['toggle-tile', field.help && 'has-help'], for: id, dataset: { key: field.key } },
     h('span', { class: 'toggle-text' },
       h('span', { class: 'toggle-label' }, field.label),
-      field.help ? h('span', { class: 'toggle-help' }, field.help) : null),
+      field.help ? h('span', { class: 'toggle-help' }, helpText(field.help)) : null),
     sw);
   return {
     field, el, isToggle: true, compact: !field.help,

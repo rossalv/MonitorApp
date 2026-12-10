@@ -61,6 +61,7 @@ def build_payload(alert: Alert, *, task_name: str = "", username: str = "", avat
         embed["fields"] = fields[:25]
     footer = alert.footer or (f"MonitorApp · {task_name}" if task_name else "MonitorApp")
     embed["footer"] = {"text": truncate(footer, 2048)}
+    _fit_embed(embed)
 
     payload: dict = {"embeds": [embed]}
     if username:
@@ -73,6 +74,31 @@ def build_payload(alert: Alert, *, task_name: str = "", username: str = "", avat
     else:
         payload["allowed_mentions"] = {"parse": []}
     return payload
+
+
+EMBED_TOTAL_LIMIT = 6000  # title + description + field names/values + footer + author, per message
+
+
+def _embed_size(embed: dict) -> int:
+    return (len(embed.get("title", "")) + len(embed.get("description", "")) + len(embed["footer"]["text"])
+            + len(embed.get("author", {}).get("name", ""))
+            + sum(len(f["name"]) + len(f["value"]) for f in embed.get("fields", [])))
+
+
+def _fit_embed(embed: dict) -> None:
+    """Discord rejects (HTTP 400) an embed over 6000 characters in total: shorten the
+    description (keeping 500 characters), then drop fields from the end."""
+    over = _embed_size(embed) - EMBED_TOTAL_LIMIT
+    if over > 0 and len(embed.get("description", "")) > 500:
+        desc = embed["description"]
+        embed["description"] = truncate(desc, max(500, len(desc) - over))
+        over -= len(desc) - len(embed["description"])
+    fields = embed.get("fields", [])
+    while over > 0 and fields:
+        dropped = fields.pop()
+        over -= len(dropped["name"]) + len(dropped["value"])
+    if not fields:
+        embed.pop("fields", None)
 
 
 def _link_fields(links: list[dict]) -> list[dict]:

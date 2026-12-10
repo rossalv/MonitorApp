@@ -58,15 +58,17 @@ class ExampleMonitor(BaseMonitor):
         except (ValueError, KeyError, TypeError):
             raise MonitorError("The product URL did not answer with the expected JSON") from None
 
-        # self.state is saved to disk, so a restart does not re-alert old news.
-        was_available = self.state.get("available")  # None on the very first check
-        self.state["available"] = available
-        self.ctx.save_state()
         self.ctx.set_status("In stock" if available else "Out of stock")
 
+        # self.state is saved to disk, so a restart does not re-alert old news.
+        was_available = self.state.get("available")  # None on the very first check
+        if was_available == available:
+            return
+        self.state["available"] = available
+        self.ctx.save_state()  # only when it changed: the engine then writes it to disk
         # The first check only records what is there: monitors never alert on it,
         # or every new task would ping for everything already in stock.
-        if was_available is None or was_available == available:
+        if was_available is None:
             return
         if not available and not self.config.get("alert_sold_out"):
             return

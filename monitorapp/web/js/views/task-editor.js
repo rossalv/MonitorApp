@@ -3,7 +3,7 @@
 
 import { api } from '../api.js';
 import { store } from '../store.js';
-import { h, openModal, focusInside, iconButton, switchControl, toast, typeBadge, withBusy, uid } from '../ui.js';
+import { h, openModal, focusInside, iconButton, replaceContent, switchControl, toast, typeBadge, withBusy, uid } from '../ui.js';
 import { fieldShell, inputWithAffix, renderField } from '../forms.js';
 import { countLines, fmtDuration, msToSeconds, plural, safeColor } from '../format.js';
 import { icon } from '../icons.js';
@@ -56,10 +56,9 @@ function showForm(modal, type, task, { fromPicker = false } = {}) {
   const editing = Boolean(task);
   modal.el.dataset.step = 'form';
   modal.setTitle(editing ? 'Edit task' : `New ${type.name} task`, type.description || '');
-  modal.lead.replaceChildren(
+  replaceContent(modal.lead,
     fromPicker ? iconButton('chevron-left', 'Back to store types', () => showPicker(modal, store.meta.monitor_types), { className: 'modal-back' }) : null,
     typeBadge(type, 'lg'));
-  modal.lead.querySelector('.modal-back')?.setAttribute('data-tip', 'Back');
 
   const config = task?.config || {};
   const controls = type.fields.map((field) => renderField(field, config[field.key], { editing, onInput: refreshSubmitLabel }));
@@ -89,7 +88,7 @@ function showForm(modal, type, task, { fromPicker = false } = {}) {
     const proxyId = uid('task-proxy');
     proxySelect = h('select', { id: proxyId, class: 'select' });
     const fillProxies = (selected) => {
-      proxySelect.replaceChildren(h('option', { value: '' }, 'No proxies (your IP)'),
+      replaceContent(proxySelect, h('option', { value: '' }, 'No proxies (your IP)'),
         store.proxyLists.map((p) => h('option', { value: p.id }, `${p.name} · ${plural(p.count, 'proxy', 'proxies')}`)));
       proxySelect.value = selected && store.proxyList(selected) ? selected : '';
     };

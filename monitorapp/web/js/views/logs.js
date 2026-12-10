@@ -2,7 +2,7 @@
 
 import { api } from '../api.js';
 import { store } from '../store.js';
-import { emptyState, h, pageHeader, toast } from '../ui.js';
+import { emptyState, h, pageHeader, replaceContent, toast } from '../ui.js';
 import { fmtNumber } from '../format.js';
 import { icon } from '../icons.js';
 import { art } from '../art.js';
@@ -134,7 +134,7 @@ export function createLogsView() {
     const key = tasks.map((t) => `${t.id}:${t.name}`).join('|');
     if (taskSelect.dataset.key === key) return;
     taskSelect.dataset.key = key;
-    taskSelect.replaceChildren(
+    replaceContent(taskSelect,
       h('option', { value: 'all' }, 'All tasks'),
       h('option', { value: APP_ONLY }, 'MonitorApp only'),
       tasks.map((t) => h('option', { value: t.id }, t.name)));

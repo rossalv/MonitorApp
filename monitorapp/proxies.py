@@ -12,6 +12,7 @@ Accepted line formats (one proxy per line, blank lines and ``#`` comments ignore
 from __future__ import annotations
 
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -29,17 +30,22 @@ class Proxy:
     password: str = ""
 
     @property
+    def _hostport(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host  # IPv6
+        return f"{host}:{self.port}"
+
+    @property
     def url(self) -> str:
         auth = ""
         if self.username:
             auth = quote(self.username, safe="") + ":" + quote(self.password, safe="") + "@"
-        return f"{self.scheme}://{auth}{self.host}:{self.port}"
+        return f"{self.scheme}://{auth}{self._hostport}"
 
     @property
     def masked(self) -> str:
         """Safe for logs: never shows the password."""
         user = f"{self.username}:***@" if self.username else ""
-        return f"{self.host}:{self.port}" if not user else f"{user}{self.host}:{self.port}"
+        return f"{user}{self._hostport}"
 
 
 def parse_proxy(line: str) -> Proxy:
@@ -55,12 +61,17 @@ def parse_proxy(line: str) -> Proxy:
             raise ValueError("missing host or port")
         return Proxy(scheme, parts.hostname, int(parts.port),
                      unquote(parts.username or ""), unquote(parts.password or ""))
-    if "@" in line:
+    ipv6 = re.match(r"^\[([0-9A-Fa-f:.]+)\]:([^:]*)(?::([^:]*):(.*))?$", line)
+    if ipv6:  # [::1]:port  or  [::1]:port:user:pass
+        host, port, user, pw = ipv6.groups()
+        return _make("http", host, port, user or "", pw or "")
+    bits = line.split(":")
+    if "@" in line and not (len(bits) >= 4 and bits[1].strip().isdigit()):
+        # user:pass@host:port (host:port:user:p@ss is handled below)
         auth, _, hostport = line.rpartition("@")
         user, _, pw = auth.partition(":")
         host, _, port = hostport.rpartition(":")
         return _make("http", host, port, user, pw)
-    bits = line.split(":")
     if len(bits) == 2:
         return _make("http", bits[0], bits[1], "", "")
     if len(bits) >= 4:

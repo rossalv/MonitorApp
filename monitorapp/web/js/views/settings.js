@@ -7,7 +7,7 @@ import { confirmDialog, copyText, h, segmented, switchControl, toast, withBusy, 
 import { inputWithAffix } from '../forms.js';
 import { msToSeconds, plural, safeImageUrl } from '../format.js';
 import { icon, logoMark } from '../icons.js';
-import { applyTheme } from '../theme.js';
+import { applyTheme, onThemeChange } from '../theme.js';
 import { notificationPermission, notificationsSupported, playChime, requestNotificationPermission } from '../notify.js';
 
 const INSTALL_CURL = 'py -m pip install curl_cffi';
@@ -190,6 +190,7 @@ export function createSettingsView({ onQuit }) {
     },
   });
   syncers.push(() => theme.setValue(store.settings.theme || 'system'));
+  onThemeChange((pref) => theme.setValue(pref)); // e.g. picked in the sidebar
 
   const notifyNote = h('span');
   const refreshNotifyNote = () => {

@@ -96,7 +96,7 @@ export function openProxyTester(list) {
     h('div', { class: 'tester-row' }, urlInput, run));
   const urlField = fieldShell({
     id: 'proxy-test-url', label: 'Test URL', control: form,
-    help: 'Tip: test against the store you monitor (e.g. https://kith.com) to see if it blocks these proxies.',
+    help: 'Tip: test against the store you monitor (paste its homepage link) to see if it blocks these proxies.',
   });
   const results = h('div', { class: 'tester-results' }, idleState());
   modal.body.append(urlField.el, results);

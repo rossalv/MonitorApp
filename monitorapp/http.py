@@ -9,6 +9,7 @@ Stores such as Shopify rate-limit plain Python far harder than a browser, so
 from __future__ import annotations
 
 import gzip
+import http.client
 import http.cookiejar
 import json as _json
 import re
@@ -173,7 +174,7 @@ class HttpClient:
             if self.backend == "curl_cffi":
                 resp = self._curl(method, full_url, headers, json, data, timeout, allow_redirects, proxy)
             else:
-                resp = self._urllib(method, full_url, headers, json, data, timeout, proxy)
+                resp = self._urllib(method, full_url, headers, json, data, timeout, proxy, allow_redirects)
         except NetworkError:
             if proxy is not None:
                 self.rotator.penalize(proxy, 30)
@@ -210,8 +211,8 @@ class HttpClient:
         return Response(r.status_code, dict(r.headers), r.content, str(r.url), elapsed, proxy)
 
     # -- urllib backend ----------------------------------------------------------
-    def _opener(self, proxy: Proxy | None) -> urllib.request.OpenerDirector:
-        key = proxy.url if proxy else ""
+    def _opener(self, proxy: Proxy | None, allow_redirects: bool = True) -> urllib.request.OpenerDirector:
+        key = f"{proxy.url if proxy else ''}|{allow_redirects}"
         opener = self._openers.get(key)
         if opener is None:
             if proxy is not None and proxy.scheme not in ("http", "https"):
@@ -221,11 +222,13 @@ class HttpClient:
             handlers.append(urllib.request.ProxyHandler(
                 {"http": proxy.url, "https": proxy.url} if proxy else {}))
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+            if not allow_redirects:
+                handlers.append(_NoRedirect())
             opener = urllib.request.build_opener(*handlers)
             self._openers[key] = opener
         return opener
 
-    def _urllib(self, method, url, headers, json, data, timeout, proxy) -> Response:
+    def _urllib(self, method, url, headers, json, data, timeout, proxy, allow_redirects=True) -> Response:
         hdrs = dict(BROWSER_HEADERS)
         hdrs.update(headers or {})
         body = None
@@ -237,15 +240,23 @@ class HttpClient:
         req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
         start = time.perf_counter()
         try:
-            with self._opener(proxy).open(req, timeout=timeout) as r:
-                raw, status, rh, final = r.read(), r.status, dict(r.headers), r.geturl()
-        except urllib.error.HTTPError as exc:
-            raw, status, rh, final = exc.read(), exc.code, dict(exc.headers or {}), url
+            try:
+                with self._opener(proxy, allow_redirects).open(req, timeout=timeout) as r:
+                    raw, status, rh, final = r.read(), r.status, dict(r.headers), r.geturl()
+            except urllib.error.HTTPError as exc:
+                raw, status, rh, final = exc.read(), exc.code, dict(exc.headers or {}), url
         except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, ssl.SSLError,
-                OSError) as exc:
+                OSError, http.client.HTTPException) as exc:
             raise NetworkError(_describe_os_error(getattr(exc, "reason", exc), url, proxy)) from None
         elapsed = int((time.perf_counter() - start) * 1000)
         return Response(status, rh, _decompress(raw, rh), final, elapsed, proxy)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """allow_redirects=False: hand the 3xx back as the response."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _decompress(raw: bytes, headers: dict[str, str]) -> bytes:
@@ -258,7 +269,7 @@ def _decompress(raw: bytes, headers: dict[str, str]) -> bytes:
                 return zlib.decompress(raw)
             except zlib.error:
                 return zlib.decompress(raw, -zlib.MAX_WBITS)
-    except (OSError, zlib.error):
+    except (OSError, EOFError, zlib.error):
         return raw
     return raw
 
@@ -305,6 +316,10 @@ def _describe_os_error(reason: object, url: str, proxy: Proxy | None) -> str:
         text = "Couldn't find the proxy's address" if proxy else "Couldn't find the site's address (DNS)"
     elif isinstance(reason, ConnectionResetError):
         text = "Connection dropped"
+    elif isinstance(reason, http.client.IncompleteRead):
+        text = "The connection closed before the page finished"
+    elif isinstance(reason, http.client.HTTPException):
+        text = "The server sent a response that isn't valid HTTP"
     elif isinstance(reason, ssl.SSLError):
         text = f"Secure connection (TLS) failed: {getattr(reason, 'reason', None) or reason}"
     else:

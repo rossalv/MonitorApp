@@ -540,7 +540,7 @@ class Engine:
 
     def bulk(self, action: str, ids: list[str] | None) -> dict:
         with self._lock:
-            targets = list(self.tasks) if not ids else [i for i in ids if i in self.tasks]
+            targets = list(self.tasks) if ids is None else [i for i in ids if i in self.tasks]
         if action == "start":
             for tid in targets:
                 self.start_task(tid)

@@ -55,7 +55,7 @@ class App:
         add("PUT", "/api/settings", lambda q, b: e.update_settings(b))
         add("GET", "/api/tasks", lambda q, b: e.list_tasks())
         add("POST", "/api/tasks", lambda q, b: e.create_tasks(b))
-        add("POST", "/api/tasks/bulk", lambda q, b: e.bulk(str(b.get("action")), b.get("ids")))
+        add("POST", "/api/tasks/bulk", lambda q, b: self._bulk(b))
         add("GET", "/api/tasks/(?P<tid>[\\w-]+)", lambda q, b, tid: e.get_task(tid))
         add("PUT", "/api/tasks/(?P<tid>[\\w-]+)", lambda q, b, tid: e.update_task(tid, b))
         add("DELETE", "/api/tasks/(?P<tid>[\\w-]+)", lambda q, b, tid: self._delete_task(tid))
@@ -78,6 +78,14 @@ class App:
     @staticmethod
     def _ok(_: Any = None) -> dict:
         return {"ok": True}
+
+    def _bulk(self, body: Any) -> dict:
+        if not isinstance(body, dict):
+            raise ApiError("Expected a JSON object")
+        ids = body.get("ids")
+        if ids is not None and not (isinstance(ids, list) and all(isinstance(i, str) for i in ids)):
+            raise ApiError("ids must be a list of task ids")
+        return self.engine.bulk(str(body.get("action")), ids)
 
     def _delete_task(self, tid: str) -> dict:
         self.engine.get_task(tid)  # 404 if missing
@@ -156,6 +164,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
+        if not getattr(self, "_body_read", False) and (
+                (self.headers.get("Content-Length") or "0").strip() != "0" or self.headers.get("Transfer-Encoding")):
+            # This request's body was never read. On a kept-alive connection it would be
+            # parsed as the next request, skipping the Host/Origin/X-MonitorApp checks.
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -184,9 +198,11 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("DELETE")
 
     def do_OPTIONS(self) -> None:  # never approve cross-origin preflights
+        self._body_read = False
         self._send(403, b"", "text/plain")
 
     def _handle(self, method: str) -> None:
+        self._body_read = False  # the handler object is reused for every request on a connection
         try:
             if not self._host_ok():
                 self._send(403, b"Forbidden host", "text/plain")
@@ -216,11 +232,18 @@ class Handler(BaseHTTPRequestHandler):
             if origin and urlsplit(origin).netloc.lower() not in self.allowed_hosts:
                 self._json(403, {"error": "Cross-origin request refused"})
                 return
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or self.headers.get("Transfer-Encoding"):
+                self._json(400, {"error": "Send the body with a valid Content-Length"})
+                return
             if length > MAX_BODY:
                 self._json(413, {"error": "Request too large"})
                 return
             raw = self.rfile.read(length) if length else b""
+            self._body_read = True
             if raw:
                 if "application/json" not in (self.headers.get("Content-Type") or ""):
                     self._json(415, {"error": "Expected application/json"})

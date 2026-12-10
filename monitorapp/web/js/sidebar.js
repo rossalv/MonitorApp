@@ -4,7 +4,7 @@ import { api } from './api.js';
 import { store } from './store.js';
 import { h, segmented, setText, setTip } from './ui.js';
 import { icon, logoMark } from './icons.js';
-import { applyTheme, themePreference } from './theme.js';
+import { applyTheme, onThemeChange, themePreference } from './theme.js';
 
 export const NAV = [
   { route: 'tasks', label: 'Tasks', icon: 'list' },
@@ -50,6 +50,7 @@ export function createSidebar() {
     },
   });
   theme.classList.add('sidebar-theme');
+  onThemeChange((pref) => theme.setValue(pref)); // e.g. picked on the Settings page
 
   const connDot = h('span', { class: 'conn-dot' });
   const connLabel = h('span', { class: 'conn-label' });
@@ -70,7 +71,9 @@ export function createSidebar() {
   function updateIssues() {
     const bad = [...store.tasks.values()].filter((t) => t.status === 'error').length;
     issueDot.hidden = bad === 0;
-    setTip(links.get('tasks'), bad ? `Tasks: ${bad} with errors` : 'Tasks');
+    const label = bad ? `Tasks, ${bad} with errors` : 'Tasks';
+    setTip(links.get('tasks'), label);
+    links.get('tasks').setAttribute('aria-label', label);
   }
   function updateConnection() {
     conn.dataset.state = store.connection;

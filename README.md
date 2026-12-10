@@ -6,6 +6,10 @@ list, but for monitors. Dark and light mode included.
 
 ![MonitorApp tasks, dark mode](docs/screenshots/tasks-dark.png)
 
+| Adding tasks | Activity feed | Light mode |
+|---|---|---|
+| ![New Shopify task form](docs/screenshots/new-task.png) | ![Activity feed of alerts](docs/screenshots/activity-dark.png) | ![Tasks in light mode](docs/screenshots/tasks-light.png) |
+
 **Store types**
 
 | Store | What it watches | Alerts |

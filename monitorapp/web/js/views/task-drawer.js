@@ -2,7 +2,7 @@
 
 import { api } from '../api.js';
 import { store } from '../store.js';
-import { h, iconButton, openDrawer, relTime, setRelTime, setStatusPill, setText, statusPill, typeBadge } from '../ui.js';
+import { breakable, h, iconButton, openDrawer, relTime, replaceContent, setRelTime, setStatusPill, setText, statusPill, typeBadge } from '../ui.js';
 import { fmtDuration, fmtNumber, plural } from '../format.js';
 import { icon } from '../icons.js';
 import { logLine } from './log-line.js';
@@ -26,7 +26,7 @@ export function openTaskDrawer(taskId) {
   const header = h('header', { class: 'drawer-header' },
     typeBadge(initial, 'lg'),
     h('div', { class: 'drawer-heading' }, nameEl, subtitleEl),
-    iconButton('x', 'Close', () => drawer.close(), { tip: false }));
+    iconButton('x', 'Close', () => drawer.close()));
   const actions = h('div', { class: 'drawer-actions' },
     toggleBtn,
     h('button', { type: 'button', class: 'btn', onclick: () => current() && openTaskEditor({ task: current() }) }, icon('edit'), 'Edit'),
@@ -59,7 +59,7 @@ export function openTaskDrawer(taskId) {
   const errorTime = relTime(null);
   const errorBox = h('section', { class: 'drawer-section' },
     h('div', { class: 'error-box' }, icon('alert-triangle', { size: 16 }),
-      h('div', null, h('div', { class: 'error-box-title' }, 'Last error ', h('span', { class: 'muted' }, '· '), errorTime), errorMsg)));
+      h('div', { class: 'error-box-text' }, h('div', { class: 'error-box-title' }, 'Last error ', h('span', { class: 'muted' }, '· '), errorTime), errorMsg)));
 
   const settingsList = h('dl', { class: 'detail-list' });
   const settings = h('section', { class: 'drawer-section' }, h('h3', { class: 'section-title' }, 'Settings'), settingsList);
@@ -115,7 +115,10 @@ export function openTaskDrawer(taskId) {
     setRelTime(lastCheck, task.last_check);
     setRelTime(started, task.running ? task.started_at : null);
     errorBox.hidden = !task.last_error;
-    setText(errorMsg, task.last_error);
+    if (errorMsg.dataset.text !== (task.last_error || '')) {
+      errorMsg.dataset.text = task.last_error || '';
+      replaceContent(errorMsg, breakable(task.last_error));
+    }
     setRelTime(errorTime, task.last_error_at, 'recently');
 
     const key = JSON.stringify([task.config, task.delay_ms, task.proxy_list_id, task.webhook_url, store.proxyList(task.proxy_list_id)?.name]);
@@ -144,7 +147,7 @@ function settingsRows(task) {
   const type = store.type(task.type);
   const rows = [];
   const row = (label, value, mono = false) => {
-    rows.push(h('dt', null, label), h('dd', { class: mono ? 'mono' : null }, value));
+    rows.push(h('dt', null, label), h('dd', { class: mono ? 'mono' : null }, typeof value === 'string' ? breakable(value) : value));
   };
   for (const field of type?.fields || []) {
     const value = task.config?.[field.key];

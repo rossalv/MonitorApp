@@ -125,7 +125,7 @@
 .task-target { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cell-status { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .task-status-text { max-width: 100%; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.task-status-text.is-error { color: var(--red-text); opacity: .9; }
+.task-status-text.is-error { color: var(--red-text); }
 .proxy-cell { min-width: 0; }
 .col-delay, .col-last { font-size: 12.5px; white-space: nowrap; }
 .alerts-count { color: var(--faint); font-weight: 600; font-size: 13px; }
@@ -254,20 +254,23 @@
   color: var(--red-text);
 }
 .error-box .icon { flex: none; margin-top: 2px; }
-.error-box-title { font-size: 12px; font-weight: 650; margin-bottom: 2px; }
-.error-box-title .reltime, .error-box-title .muted { color: inherit; opacity: .75; font-weight: 500; }
-.error-box-msg { color: var(--text-2); font-size: 12.5px; overflow-wrap: anywhere; font-family: var(--font-mono); }
+.error-box-text { flex: 1; min-width: 0; }
+.error-box-title { font-size: 12px; font-weight: 650; margin-bottom: 3px; }
+.error-box-title .reltime, .error-box-title .muted { color: inherit; font-weight: 500; }
+/* Long URLs carry <wbr> hints (breakable() in ui.js); break-word is the last resort. */
+.error-box-msg { color: var(--text); font-size: 13px; line-height: 1.5; overflow-wrap: break-word; text-wrap: pretty; }
 
 .detail-list { display: grid; grid-template-columns: minmax(120px, auto) minmax(0, 1fr); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; font-size: 13px; }
 .detail-list dt, .detail-list dd { padding: 8px 12px; border-top: 1px solid var(--border-subtle); }
 .detail-list dt:first-of-type, .detail-list dd:first-of-type { border-top: 0; }
 .detail-list dt { color: var(--muted); background: color-mix(in srgb, var(--raised) 40%, transparent); }
-.detail-list dd { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.detail-list dd { min-width: 0; overflow-wrap: break-word; white-space: pre-wrap; }
 .detail-list dd.mono { font-size: 12px; }
 .bool { font-weight: 600; font-size: 12px; }
 .bool.is-on { color: var(--green-text); }
 .bool.is-off { color: var(--faint); }
-.drawer-log .console { height: 260px; }
+/* Grows with the log, then scrolls; a few lines don't leave a big empty box. */
+.drawer-log .console { min-height: 96px; max-height: 300px; }
 
 /* =========================================================================================
    Activity
