@@ -34,7 +34,8 @@ More store types can be added as a single Python file: see [Adding a store type]
 
 1. Install **Python 3.10+** from [python.org](https://www.python.org/downloads/) and tick
    *Add python.exe to PATH*.
-2. Download this folder (Code → Download ZIP, then unzip), or `git clone` it.
+2. Download the latest release from the [Releases page](https://github.com/rossalv/MonitorApp/releases/latest)
+   (*Source code (zip)*) and unzip it, or `git clone` this repo.
 3. Double-click **`run.bat`**. The first run sets everything up (about a minute), then
    MonitorApp opens in its own window.
 4. Create a webhook in Discord (Edit Channel → Integrations → Webhooks → New Webhook →
