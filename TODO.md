@@ -26,10 +26,21 @@ Notes for when we build it:
   `/start`, `/stop`). This works anywhere with no network setup, since alerts already
   go to Discord, but it needs a Discord bot token.
 
+### [ ] One-click Windows `.exe`
+
+Download one `MonitorApp.exe` and double-click it: no Python install, no `run.bat`.
+Settings and tasks stay in a `data` folder next to the `.exe` (the app already does
+this when it is built as an exe). Needs a build script (e.g. PyInstaller) that bundles
+the UI files and every monitor plugin, and a test on a clean Windows PC.
+
+### [ ] "Send test alert" per task
+
+A button on each task that posts a sample alert from that task to Discord, so I can
+preview exactly what its messages look like (and check its webhook) without waiting
+for a real restock.
+
 ## Ideas to consider
 
 Suggestions that came up while building the app; delete any you don't want.
 
-- [ ] One-click Windows `.exe` build, so no Python install is needed.
 - [ ] Export / import tasks and proxy lists (back up or move to another PC).
-- [ ] "Send test alert" per task, to preview exactly what its Discord message looks like.
