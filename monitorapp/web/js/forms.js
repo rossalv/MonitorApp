@@ -13,10 +13,10 @@ const KEYWORD_HINTS = [
   { label: 'a|b', insert: '|', tip: 'Either word matches, e.g. jordan|yeezy', inline: true },
 ];
 
-// Plugin help text spells out syntax such as +word, -word, a|b or /a/path. Those tokens
-// are shown as code so they never break across lines (a lone "-" at a line end reads
-// as a dash, not as part of "-word").
-const HELP_TOKEN = /(^|[\s(“"'])([+-][\p{L}\p{N}_]+|[\p{L}\p{N}_]+(?:\|[\p{L}\p{N}_]+)+|\/[\w-]+(?:\/[\w.-]+)+)(?=$|[\s,.;:)”"'])/gu;
+// Plugin help text spells out syntax such as +word, -word, a|b, a+b or /a/path. Those
+// tokens are shown as code so they never break across lines (a lone "-" at a line end
+// reads as a dash, not as part of "-word").
+const HELP_TOKEN = /(^|[\s(“"'])([+-][\p{L}\p{N}_]+|[\p{L}\p{N}_]+(?:[|+][\p{L}\p{N}_]+)+|\/[\w-]+(?:\/[\w.-]+)+)(?=$|[\s,.;:)”"'])/gu;
 
 export function helpText(text) {
   const source = String(text || '');

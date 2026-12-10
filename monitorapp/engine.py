@@ -7,14 +7,16 @@ import concurrent.futures
 import copy
 import logging
 import random
+import sys
 import threading
 import time
 import traceback
 from typing import Any
 
-from .discord import DiscordNotifier, build_payload, is_discord_webhook
+from .discord import Delivery, DiscordNotifier, build_payload, is_discord_webhook
 from .events import EventBus
-from .http import IMPERSONATE_CHOICES, HttpClient, HttpError, NetworkError, RateLimited, HAVE_CURL_CFFI
+from .http import (IMPERSONATE_CHOICES, INSTALL_CURL_CFFI, HttpClient, HttpError, NetworkError, RateLimited,
+                   HAVE_CURL_CFFI)
 from .monitors import Alert, BaseMonitor, MonitorContext, MonitorError, StopRequested, load_plugins
 from .proxies import ProxyRotator, parse_proxy, parse_proxy_list
 from .storage import DEFAULT_SETTINGS, Storage
@@ -24,6 +26,7 @@ log = logging.getLogger("monitorapp.engine")
 
 MAX_DELAY_MS = 3_600_000
 STATE_SAVE_EVERY_S = 5.0
+OUTBOX_MAX_AGE_MS = 3_600_000  # Discord alerts left unsent at quit are sent on the next start if younger
 
 
 class ApiError(Exception):
@@ -40,6 +43,15 @@ def _backoff(failures: int, delay_s: float) -> float:
 
 
 class TaskRunner(threading.Thread):
+    """Runs one task's monitor. A restart (new name, delay, proxies, Stop then Start...)
+    starts a new runner that first waits for the old one, which saves the task's state
+    for it and still sends the alerts it finds while stopping.
+
+    Each runner belongs to one *state generation* of its task. Wiping the state (new
+    settings, a reset, deleting the task) starts a new generation, and so does a new
+    runner that gives up waiting for a stuck old one. A runner of an older generation
+    may neither save the state nor send alerts: what it knows is being thrown away."""
+
     def __init__(self, engine: "Engine", task: dict, prev: "TaskRunner | None" = None):
         super().__init__(name=f"task-{task['id']}", daemon=True)
         self.engine = engine
@@ -47,12 +59,18 @@ class TaskRunner(threading.Thread):
         self.task_id = task["id"]
         self.prev = prev
         self.stop_event = threading.Event()
-        self.discard_state = False
+        self.state_gen = engine._state_gen.get(self.task_id, 0)
+        self.state: dict | None = None  # the monitor's state, once loaded
         self._dirty = False
+        self._alerted = False  # the current check sent an alert: save the state right after it
         self._last_save = 0.0
 
     def stop(self) -> None:
         self.stop_event.set()
+
+    @property
+    def owns_state(self) -> bool:
+        return self.engine._state_gen.get(self.task_id, 0) == self.state_gen
 
     # -- callbacks handed to the monitor -----------------------------------------
     def _log(self, level: str, msg: str) -> None:
@@ -61,13 +79,17 @@ class TaskRunner(threading.Thread):
     def _mark_dirty(self) -> None:
         self._dirty = True
 
-    def _save_state(self, state: dict, force: bool = False) -> None:
-        if self.discard_state or not (self._dirty or force):
+    def save_state(self, force: bool = False) -> None:
+        """Write the state if it changed, at most every few seconds unless ``force``."""
+        if self.state is None or not (self._dirty or force):
             return
         if not force and time.monotonic() - self._last_save < STATE_SAVE_EVERY_S:
             return
         try:
-            self.engine.storage.save_state(self.task_id, state)
+            with self.engine._state_lock:  # so a wipe can't happen between the check and the write
+                if not self.owns_state:
+                    return
+                self.engine.storage.save_state(self.task_id, self.state)
             self._dirty = False
             self._last_save = time.monotonic()
         except Exception as exc:
@@ -77,7 +99,9 @@ class TaskRunner(threading.Thread):
     def run(self) -> None:  # noqa: C901 - the loop is clearer in one place
         eng = self.engine
         if self.prev is not None and self.prev.is_alive():
-            self.prev.join(timeout=60)
+            self.prev.join(timeout=60)  # it saves the state this runner is about to load
+            if self.prev.is_alive():
+                eng._take_over_state(self)  # stuck in a request: it may no longer save or alert
         self.prev = None
         if self.stop_event.is_set():
             eng._set_runtime(self.task_id, status="idle", runner=self)
@@ -96,7 +120,12 @@ class TaskRunner(threading.Thread):
         rotator = ProxyRotator(proxy_lines)
         http = HttpClient(rotator=rotator, prefer=settings["http_client"], impersonate=settings["impersonate"],
                           timeout=float(settings["request_timeout_s"]), log=self._log)
-        state = eng.storage.load_state(self.task_id)
+        try:
+            state = eng.storage.load_state(self.task_id)
+        except OSError as exc:  # held by another program for longer than read_json waits
+            self._log("warning", f"Could not read what this task saw before ({exc}); it will re-baseline")
+            state = {}
+        self.state = state
         ctx = MonitorContext(
             task_id=self.task_id, task_name=task["name"], config=task["config"], state=state, http=http,
             stop_event=self.stop_event, _log=self._log, _alert=lambda a: eng._on_alert(self, a),
@@ -158,7 +187,8 @@ class TaskRunner(threading.Thread):
                     self._report_failure(exc, f"{type(exc).__name__}: {exc}{where} · retrying in {wait:.0f}s",
                                          "error", failures, last_err)
                     last_err = str(exc)
-                self._save_state(state)
+                self.save_state(force=self._alerted)  # an alert went out: never re-send it after a crash
+                self._alerted = False
                 if self.stop_event.wait(wait * random.uniform(0.9, 1.1)):
                     break
         except StopRequested:
@@ -175,7 +205,7 @@ class TaskRunner(threading.Thread):
                     monitor.teardown()
                 except Exception:
                     log.exception("teardown failed")
-            self._save_state(state, force=True)
+            self.save_state(force=True)
             http.close()
             eng._runner_finished(self)
 
@@ -214,12 +244,18 @@ class Engine:
             if isinstance(p, dict) and p.get("id")
         }
         saved_alerts = storage.load("alerts", [])
-        for alert in (saved_alerts if isinstance(saved_alerts, list) else [])[-(self.bus.alerts.maxlen or 300):]:
-            if isinstance(alert, dict):
-                self.bus.alerts.append(alert)
+        saved_alerts = [a for a in (saved_alerts if isinstance(saved_alerts, list) else []) if isinstance(a, dict)]
+        for alert in saved_alerts:
+            alert.setdefault("discord", "off")  # saved before delivery was tracked
+            alert.setdefault("discord_error", "")
+        self.bus.restore_alerts(saved_alerts)
         self.runtime: dict[str, dict] = {tid: self._fresh_runtime() for tid in self.tasks}
         self.runners: dict[str, TaskRunner] = {}
-        self.notifier = DiscordNotifier(log=lambda level, msg: self.bus.log(level, msg))
+        self._state_lock = threading.Lock()
+        self._state_gen: dict[str, int] = {}  # see TaskRunner
+        self.discord_health: dict = {"ok": None, "error": "", "ts": None}
+        self.notifier = DiscordNotifier(log=lambda level, msg: self.bus.log(level, msg),
+                                        on_result=self._on_discord_result)
         self._dirty_tasks: set[str] = set()
         self._alerts_dirty = False
         self._warned_no_webhook: set[str] = set()
@@ -231,9 +267,13 @@ class Engine:
         self._ticker.start()
         backend = "curl_cffi" if HAVE_CURL_CFFI and self.settings["http_client"] != "urllib" else "urllib"
         self.bus.log("info", f"MonitorApp ready · {len(self.monitors)} store types · HTTP: {backend}")
+        for name, backup in self.storage.set_aside:
+            self.bus.log("warning", f"{name} could not be read and was moved to {backup}; "
+                                    "your previous data is in that file")
         if not HAVE_CURL_CFFI:
             self.bus.log("warning", "curl_cffi is not installed. Stores like Shopify block plain Python much "
-                                    "more often. Install it: py -m pip install curl_cffi")
+                                    f"more often. Install it: {INSTALL_CURL_CFFI}")
+        self._resend_outbox()
         if self.settings.get("resume_on_launch"):
             resumed = [tid for tid, t in self.tasks.items() if t.get("running")]
             for tid in resumed:
@@ -245,7 +285,10 @@ class Engine:
                 t["running"] = False
             self._save_tasks()
 
-    def shutdown(self, timeout: float = 5.0) -> None:
+    def shutdown(self, timeout: float = 5.0, discord_timeout: float = 5.0) -> None:
+        """Stop every task (waiting up to ``timeout`` s), send queued Discord alerts
+        (up to ``discord_timeout`` s; the rest go to outbox.json for the next start)
+        and save everything."""
         self._closing = True
         with self._lock:
             runners = list(self.runners.values())
@@ -254,7 +297,52 @@ class Engine:
         deadline = time.monotonic() + timeout
         for r in runners:
             r.join(max(0.1, deadline - time.monotonic()))
+        for r in runners:
+            if r.is_alive():  # stuck in a request: keep what it has seen so far
+                r.save_state(force=True)
+        unsent = self.notifier.flush(discord_timeout)
+        if unsent:
+            try:
+                self.storage.save("outbox", unsent)
+                log.warning("%d Discord alert(s) not sent yet; they will be sent on the next start", len(unsent))
+            except Exception:
+                log.exception("Could not save the unsent Discord alerts")
         self._flush(force=True)
+
+    def _resend_outbox(self) -> None:
+        """Send the Discord alerts left unsent when the app last quit (if under an hour
+        old). Alerts that never made it are marked as failed."""
+        try:
+            outbox = self.storage.load("outbox", [])
+            if outbox:
+                self.storage.delete("outbox")
+        except OSError as exc:
+            self.bus.log("warning", f"Could not read the Discord alerts left unsent last time: {exc}")
+            return
+        resent = 0
+        queued: set = set()
+        for item in outbox if isinstance(outbox, list) else []:
+            if not (isinstance(item, dict) and isinstance(item.get("url"), str)
+                    and isinstance(item.get("payload"), dict) and isinstance(item.get("meta"), dict)):
+                continue
+            created = item.get("created") if isinstance(item.get("created"), int) else 0
+            if now_ms() - created < OUTBOX_MAX_AGE_MS:
+                self.notifier.send(item["url"], item["payload"], label=str(item.get("label") or ""),
+                                   meta=item["meta"], created=created)
+                queued.add(item["meta"].get("alert_id"))
+                resent += 1
+        stale = 0
+        for entry in list(self.bus.alerts):
+            if entry.get("discord") in ("queued", "retrying") and entry.get("id") not in queued:
+                self.bus.update_alert(entry.get("id"), discord="failed",
+                                      discord_error="MonitorApp was closed before it could be sent")
+                stale += 1
+        if stale:
+            self._alerts_dirty = True
+            self.bus.log("warning", f"{stale} Discord alert(s) from last time were never sent "
+                                    "(MonitorApp was closed first)")
+        if resent:
+            self.bus.log("info", f"Sending {resent} Discord alert(s) left over from last time")
 
     def _tick(self) -> None:
         last_alert_save = 0.0
@@ -279,7 +367,11 @@ class Engine:
 
     def _save_alerts(self) -> None:
         self._alerts_dirty = False
-        self.storage.save("alerts", list(self.bus.alerts))
+        try:
+            self.storage.save("alerts", list(self.bus.alerts))
+        except Exception:
+            self._alerts_dirty = True  # try again on the next tick
+            raise
 
     # ------------------------------------------------------------------ settings
     def get_settings(self) -> dict:
@@ -313,12 +405,29 @@ class Engine:
                 raise ApiError("The webhook URL should start with https://discord.com/api/webhooks/")
             changed_http = any(new[k] != self.settings[k] for k in ("http_client", "impersonate",
                                                                      "request_timeout_s"))
+            changed_webhook = new["webhook_url"] != self.settings["webhook_url"]
             self.settings = new
             self.storage.save("settings", new)
+        if changed_webhook:
+            self._set_discord_health(None, "")
         if changed_http:
             self._restart_running(lambda t: True, reason="HTTP settings changed")
         self.bus.publish("settings", self.get_settings())
         return self.get_settings()
+
+    def get_discord_health(self) -> dict:
+        with self._lock:
+            return dict(self.discord_health)
+
+    def _set_discord_health(self, ok: bool | None, error: str) -> None:
+        """``ok``: None = nothing sent to the current webhook yet, True = the last
+        delivery worked, False = an alert could not be delivered (``error`` says why)."""
+        with self._lock:
+            if (self.discord_health["ok"], self.discord_health["error"]) == (ok, error):
+                return
+            self.discord_health = {"ok": ok, "error": error, "ts": None if ok is None else now_ms()}
+            health = dict(self.discord_health)
+        self.bus.publish("discord_health", health)
 
     # ------------------------------------------------------------------ meta
     def meta(self) -> dict:
@@ -327,14 +436,16 @@ class Engine:
             "monitor_types": types,
             "http_backends": {"curl_cffi": HAVE_CURL_CFFI, "urllib": True},
             "impersonate_choices": list(IMPERSONATE_CHOICES),
+            "in_venv": sys.prefix != sys.base_prefix,
+            "install_curl_cffi": INSTALL_CURL_CFFI,
         }
 
     # ------------------------------------------------------------------ tasks
     @staticmethod
     def _fresh_runtime() -> dict:
         return {"status": "idle", "status_text": "", "checks": 0, "alerts": 0, "errors": 0,
-                "last_check": None, "last_error": "", "last_error_at": None, "latency_ms": None,
-                "started_at": None}
+                "discord_failures": 0, "last_check": None, "last_error": "", "last_error_at": None,
+                "latency_ms": None, "started_at": None}
 
     def _view(self, tid: str) -> dict:
         t = self.tasks[tid]
@@ -395,8 +506,12 @@ class Engine:
         if webhook and not webhook.startswith(("http://", "https://")):
             raise ApiError("The task's webhook URL should start with https://discord.com/api/webhooks/")
         name = str(payload.get("name") or "").strip()
+        if not name and existing and "name" not in payload:
+            name = existing["name"]
+        if existing and name == existing["name"] == truncate(cls.default_task_name(existing["config"]), 80):
+            name = ""  # still the automatic name: follow the new store/URL
         if not name:
-            name = existing["name"] if existing and "name" not in payload else cls.default_task_name(config)
+            name = cls.default_task_name(config)
         return {"type": cls.type_id, "name": truncate(name, 80), "config": config, "delay_ms": delay,
                 "proxy_list_id": proxy_list_id, "webhook_url": webhook}
 
@@ -463,12 +578,11 @@ class Engine:
             was_running = existing.get("running")
             old = self.runners.get(tid)
             if config_changed:
+                self._wipe_state(tid)  # before stop(): the stopping runner must not save it back
                 if old is not None:
-                    old.discard_state = True
                     old.stop()
-                self.storage.delete_state(tid)
                 rt = self.runtime[tid]
-                rt.update(checks=0, alerts=0, errors=0, last_error="", status_text="")
+                rt.update(checks=0, alerts=0, errors=0, discord_failures=0, last_error="", status_text="")
         if was_running and runtime_changed:
             self._spawn(tid, restart=True)
         self._mark(tid)
@@ -479,14 +593,13 @@ class Engine:
             for tid in ids:
                 if tid not in self.tasks:
                     continue
+                self._wipe_state(tid)
                 runner = self.runners.pop(tid, None)
                 if runner is not None:
-                    runner.discard_state = True
                     runner.stop()
                 del self.tasks[tid]
                 self.runtime.pop(tid, None)
                 self._dirty_tasks.discard(tid)
-                self.storage.delete_state(tid)
             self._save_tasks()
         self.bus.publish("tasks_removed", list(ids))
 
@@ -511,7 +624,7 @@ class Engine:
         self.bus.publish("tasks", [view])
         return view
 
-    def start_task(self, tid: str) -> None:
+    def start_task(self, tid: str, *, save: bool = True) -> None:
         with self._lock:
             t = self.tasks.get(tid)
             if t is None:
@@ -520,33 +633,55 @@ class Engine:
             if t.get("running") and runner is not None and runner.is_alive() and not runner.stop_event.is_set():
                 return
             t["running"] = True
-            self._save_tasks()
+            if save:
+                self._save_tasks()
         self._spawn(tid)
 
-    def stop_task(self, tid: str) -> None:
+    def stop_task(self, tid: str, *, save: bool = True) -> None:
         with self._lock:
             t = self.tasks.get(tid)
             if t is None:
                 raise ApiError("Task not found", 404)
             t["running"] = False
-            self._save_tasks()
+            if save:
+                self._save_tasks()
             runner = self.runners.get(tid)
-            if runner is not None and runner.is_alive():
+            if runner is not None:
                 runner.stop()
-                self.runtime[tid]["status"] = "stopping"
-            else:
-                self.runtime[tid]["status"] = "idle"
+            self.runtime[tid]["status"] = "stopping" if runner is not None and runner.is_alive() else "idle"
             self._mark(tid)
+
+    def reset_state(self, tid: str) -> dict:
+        """Forget everything the task has seen: its next check re-baselines silently."""
+        with self._lock:
+            t = self.tasks.get(tid)
+            if t is None:
+                raise ApiError("Task not found", 404)
+            self._wipe_state(tid)
+            runner = self.runners.get(tid)
+            if runner is not None:
+                runner.stop()
+            running = bool(t.get("running"))
+        if running:
+            self._spawn(tid, restart=True)
+        self._task_log(tid, "info", "Forgot what this task has seen: its next check records the store again, "
+                                    "without alerts")
+        return self.get_task(tid)
 
     def bulk(self, action: str, ids: list[str] | None) -> dict:
         with self._lock:
             targets = list(self.tasks) if ids is None else [i for i in ids if i in self.tasks]
-        if action == "start":
-            for tid in targets:
-                self.start_task(tid)
-        elif action == "stop":
-            for tid in targets:
-                self.stop_task(tid)
+        if action in ("start", "stop"):
+            fn = self.start_task if action == "start" else self.stop_task
+            try:
+                for tid in targets:
+                    try:
+                        fn(tid, save=False)
+                    except ApiError:
+                        pass  # deleted meanwhile
+            finally:
+                with self._lock:
+                    self._save_tasks()  # once, not once per task
         elif action == "delete":
             self.delete_tasks(targets)
         else:
@@ -571,7 +706,9 @@ class Engine:
             rt = self.runtime[tid]
             rt.update(status="starting", last_error="")
             self._mark(tid)
-        runner.start()
+            # Start it before releasing the lock: a runner that is in self.runners but not
+            # alive yet would look finished to the next start/stop, and be orphaned.
+            runner.start()
 
     def _restart_running(self, predicate, reason: str) -> None:
         with self._lock:
@@ -583,6 +720,20 @@ class Engine:
 
     def _save_tasks(self) -> None:
         self.storage.save("tasks", list(self.tasks.values()))
+
+    def _wipe_state(self, tid: str) -> None:
+        """Forget what a task has seen. Runners started before this can no longer save
+        its state or send its alerts (see TaskRunner)."""
+        with self._state_lock:
+            self._state_gen[tid] = self._state_gen.get(tid, 0) + 1
+            self.storage.delete_state(tid)
+
+    def _take_over_state(self, runner: TaskRunner) -> None:
+        """``runner`` gave up waiting for its stuck predecessor: from now on only
+        ``runner`` may save the task's state or send its alerts."""
+        with self._state_lock:
+            if runner.owns_state:
+                runner.state_gen = self._state_gen[runner.task_id] = runner.state_gen + 1
 
     # ------------------------------------------------------------------ runner callbacks
     def _mark(self, tid: str) -> None:
@@ -635,30 +786,54 @@ class Engine:
             raise TypeError("monitors must report Alert objects")
         tid = runner.task_id
         with self._lock:
-            if not self._is_current(runner):
+            # A runner that is merely being restarted still alerts (its successor loads the
+            # state it saves); one whose state is being thrown away does not.
+            if not runner.owns_state:
                 return
             t = self.tasks.get(tid)
             if t is None:
                 return
+            runner._alerted = True
             cls = self.monitors.get(t["type"])
             self.runtime[tid]["alerts"] += 1
             self._dirty_tasks.add(tid)
             task_name, webhook = t["name"], t.get("webhook_url") or self.settings["webhook_url"]
             settings = dict(self.settings)
-        entry = {"task_id": tid, "task_name": task_name, "type": t["type"],
-                 "type_name": cls.name if cls else t["type"], **alert.to_dict()}
-        self.bus.alert(entry)
+        entry = self.bus.alert({"task_id": tid, "task_name": task_name, "type": t["type"],
+                                "type_name": cls.name if cls else t["type"], **alert.to_dict(),
+                                "discord": "queued" if webhook else "off", "discord_error": ""})
         self._alerts_dirty = True
         self.bus.log("alert", f"{alert.kind_label}: {alert.title}", task_id=tid, task_name=task_name)
         if webhook:
             payload = build_payload(alert, task_name=task_name, username=settings["webhook_username"],
                                     avatar_url=settings["webhook_avatar_url"],
                                     content=alert.content or settings["webhook_content"])
-            self.notifier.send(webhook, payload, label=task_name)
+            self.notifier.send(webhook, payload, label=task_name, meta={"alert_id": entry["id"], "task_id": tid})
         elif tid not in self._warned_no_webhook:
             self._warned_no_webhook.add(tid)
             self.bus.log("warning", "No Discord webhook set: alerts only show in Activity. "
                                     "Add one in Settings.", task_id=tid, task_name=task_name)
+
+    def _on_discord_result(self, delivery: Delivery, status: str, error: str) -> None:
+        """Called by the notifier's thread for every outcome of an alert's delivery."""
+        tid = delivery.meta.get("task_id")
+        entry = self.bus.update_alert(delivery.meta.get("alert_id"), discord=status, discord_error=error)
+        if entry is not None:
+            self._alerts_dirty = True
+        what = f"“{entry['title']}”" if entry and entry.get("title") else "an alert"
+        if status == "sent":
+            self._set_discord_health(True, "")
+        elif status == "retrying" and delivery.failures == 1:
+            self._task_log(tid, "warning", f"Discord did not take {what} ({error}); "
+                                           "retrying for up to an hour")
+        elif status == "failed":
+            with self._lock:
+                rt = self.runtime.get(tid)
+                if rt is not None:
+                    rt["discord_failures"] += 1
+                    self._dirty_tasks.add(tid)
+            self._task_log(tid, "error", f"Could not send {what} to Discord: {error}")
+            self._set_discord_health(False, error)
 
     # ------------------------------------------------------------------ proxies
     def _proxy_lines(self, list_id: str | None) -> list[str]:
@@ -778,5 +953,7 @@ class Engine:
         body = build_payload(alert, task_name="Webhook test", username=settings["webhook_username"],
                              avatar_url=settings["webhook_avatar_url"], content="")
         ok, msg = self.notifier.send_now(url, body)
+        if ok and url == settings["webhook_url"]:
+            self._set_discord_health(True, "")
         warning = "" if is_discord_webhook(url) else "This doesn't look like a Discord webhook URL."
         return {"ok": ok, "message": msg, "warning": warning}

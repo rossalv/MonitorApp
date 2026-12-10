@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
+
+log = logging.getLogger("monitorapp.storage")
 
 
 def now_ms() -> int:
@@ -23,23 +26,52 @@ def new_id(prefix: str) -> str:
 _write_lock = threading.Lock()
 
 
-def read_json(path: Path, default: Any) -> Any:
-    """Read a JSON file, returning ``default`` if it is missing or unreadable.
+def read_json(path: Path, default: Any, *, on_corrupt: Callable[[Path, Path], None] | None = None) -> Any:
+    """Read a JSON file; a missing file gives ``default``.
 
-    A corrupt file is kept aside as ``<name>.corrupt`` so the user's data is
-    never silently thrown away.
+    * A UTF-8 byte-order mark (Notepad, PowerShell) is fine.
+    * Content that is not JSON is moved aside to ``<name>.corrupt-<date>-<time>``
+      (never overwriting an earlier one), logged, reported to ``on_corrupt(path,
+      backup)``, and ``default`` is returned.
+    * A file that can't be *opened* is not corrupt: antivirus, OneDrive or a backup
+      tool may hold it for a moment. Reading is retried for about 1.5 s, then the
+      OSError is raised, so nobody starts from defaults and overwrites the real file.
     """
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        return default
-    except (OSError, ValueError):
+    for attempt in range(6):
         try:
-            os.replace(path, path.with_suffix(path.suffix + ".corrupt"))
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            break
+        except FileNotFoundError:
+            return default
         except OSError:
-            pass
+            if attempt == 5:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+    try:
+        return json.loads(raw.decode("utf-8-sig"))
+    except ValueError as exc:  # not JSON, not UTF-8, or empty
+        backup = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}")
+        n = 2
+        while backup.exists():
+            backup = backup.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}-{n}")
+            n += 1
+        os.replace(path, backup)  # if even this fails, raise: never return defaults over real data
+        log.warning("%s could not be read (%s); moved it to %s", path.name, exc, backup.name)
+        if on_corrupt is not None:
+            on_corrupt(path, backup)
         return default
+
+
+def json_text(data: Any, **kwargs: Any) -> str:
+    """``json.dumps`` that keeps text readable but is always valid UTF-8: a lone
+    surrogate (half an emoji, from a store's JSON) is written as a \\u escape."""
+    text = json.dumps(data, ensure_ascii=False, **kwargs)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(data, **kwargs)
+    return text
 
 
 def write_json(path: Path, data: Any) -> None:
@@ -47,18 +79,44 @@ def write_json(path: Path, data: Any) -> None:
     where antivirus or an open editor can hold the target for a moment."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    payload = json.dumps(data, indent=2, ensure_ascii=False)
+    payload = json_text(data, indent=2)
     with _write_lock:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(payload)
-        for attempt in range(6):
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())  # a power cut must not leave an empty file behind
+            for attempt in range(6):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+        except BaseException:
             try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
+
+def scrub_surrogates(value: Any) -> Any:
+    """Replace lone surrogates (``"\\ud83d"`` in a store's JSON: half an emoji) in
+    every string of a parsed JSON value with U+FFFD, so the text can always be
+    encoded, logged and sent on."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+            return value
+        except UnicodeEncodeError:
+            return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, list):
+        return [scrub_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {scrub_surrogates(k): scrub_surrogates(v) for k, v in value.items()}
+    return value
 
 
 def normalize_url(raw: str, *, default_scheme: str = "https") -> str:

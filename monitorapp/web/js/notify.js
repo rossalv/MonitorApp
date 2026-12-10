@@ -53,19 +53,38 @@ export async function requestNotificationPermission() {
   }
 }
 
-/** Show a desktop notification for an alert while the window is in the background. */
-export function desktopNotify(alert, onClick) {
+function showNotification(title, options, onClick) {
   if (notificationPermission() !== 'granted') return;
-  if (!document.hidden && document.hasFocus()) return;
-  const parts = [alert.price, alert.store || alert.task_name].filter(Boolean);
-  const note = new Notification(`${alert.kind_label || 'Alert'}: ${alert.title}`, {
-    body: parts.join(' · '),
-    icon: safeImageUrl(alert.image) || undefined,
-    tag: `monitorapp-${alert.id}-${alert.ts}`,
-  });
+  if (!document.hidden && document.hasFocus()) return; // only while MonitorApp is in the background
+  const note = new Notification(title, options);
   note.onclick = () => {
     window.focus();
     onClick?.();
     note.close();
   };
+}
+
+/**
+ * Desktop notification for new alerts. One alert gets its own; a burst (a restock
+ * often sends many at once) gets one summary that replaces the previous one.
+ */
+export function desktopNotify(alerts, onClick) {
+  if (!alerts.length) return;
+  if (alerts.length === 1) {
+    const [alert] = alerts;
+    showNotification(`${alert.kind_label || 'Alert'}: ${alert.title}`, {
+      body: [alert.price, alert.store || alert.task_name].filter(Boolean).join(' · '),
+      icon: safeImageUrl(alert.image) || undefined,
+      tag: `monitorapp-${alert.id}-${alert.ts}`,
+    }, onClick);
+    return;
+  }
+  const stores = [...new Set(alerts.map((a) => a.store || a.task_name).filter(Boolean))];
+  const titles = alerts.slice(0, 3).map((a) => a.title).filter(Boolean);
+  if (alerts.length > titles.length) titles.push('…');
+  showNotification(`${alerts.length} new alerts`, {
+    body: [stores.join(', '), ...titles].filter(Boolean).join('\n'),
+    tag: 'monitorapp-burst',
+    renotify: true,
+  }, onClick);
 }

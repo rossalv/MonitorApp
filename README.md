@@ -14,20 +14,20 @@ list, but for monitors. Dark and light mode included.
 
 | Store | What it watches | Alerts |
 |---|---|---|
-| **Shopify** | Any Shopify store (`/products.json`): paste one store per line to add several tasks at once | New products, new sizes/variants, restocks, price changes, sold out, with one-click add-to-cart links per size |
-| **Rockstar Store** | store.rockstargames.com (collections, product pages and the sitemap) | New products, new variants, new product pages, restocks, low stock (once per dip, no repeat pings), price changes, sold out |
-| **Website** | Any web page | Text appears (e.g. "Add to cart"), text disappears, or the page changes |
+| **Shopify** | Any Shopify store (`/products.json`): paste one store per line to add several tasks at once | New products, new sizes/variants, restocks, price changes, sold out, the store opening (password page removed), with one-click add-to-cart links per size |
+| **Rockstar Store** | store.rockstargames.com (collections, product pages and the sitemap) | New products, new variants, new product pages, restocks, low stock (once per dip, no repeat pings), price changes, sold out; one alert per product with every size that changed, and a store-wide sale as one message |
+| **Website** | Any web page | Text appears (e.g. "Add to cart"), text disappears, or the page changes; password, queue and bot-check pages are skipped, not read as the page |
 
 More store types can be added as a single Python file: see [Adding a store type](docs/ARCHITECTURE.md#adding-a-store-type).
 
 **Features**
 
 - **Tasks**: add, edit, duplicate, start/stop and bulk actions; live status, last check and alert counts; a detail drawer with each task's live log.
-- **Discord**: one default webhook, optional per-task webhooks, bot name/avatar, and an optional ping such as `@everyone` or `<@&ROLE_ID>`. Alerts are queued and sent within Discord's rate limits.
+- **Discord**: one default webhook, optional per-task webhooks, bot name/avatar, and an optional ping such as `@everyone` or `<@&ROLE_ID>`. Alerts are queued and sent within Discord's rate limits, and retried for up to an hour while Discord is down. If Discord refuses them (for example, the webhook was deleted), the Tasks page says so and Activity marks the alerts it missed.
 - **Proxies**: named proxy lists (`host:port`, `host:port:user:pass`, `http://user:pass@host:port`, `socks5://…`), rotated per request with failing proxies benched for a minute, plus a built-in proxy tester.
 - **Activity**: every alert with its image, price, sizes and links, filterable, even without Discord set up.
 - **Logs**: live, filterable console for every task.
-- **Survives restarts**: tasks, settings and what each monitor has already seen are saved, so a restart never re-pings old products, and running tasks resume.
+- **Survives restarts**: tasks, settings and what each monitor has already seen are saved, so a restart never re-pings old products, and running tasks resume. Alerts still on their way to Discord when you quit are sent on the next start.
 - **Fewer blocks**: uses [`curl_cffi`](https://github.com/lexiforest/curl_cffi) to look like real Chrome to the store, which avoids most of the 429s plain Python gets. Without it, the app still runs.
 
 ## Getting started (Windows)
@@ -37,12 +37,17 @@ More store types can be added as a single Python file: see [Adding a store type]
 2. Download this folder (Code → Download ZIP, then unzip), or `git clone` it.
 3. Double-click **`run.bat`**. The first run sets everything up (about a minute), then
    MonitorApp opens in its own window.
-4. Paste your **Discord webhook** (Discord → channel settings → Integrations → Webhooks →
-   *Copy Webhook URL*) and press **Test**.
+4. Create a webhook in Discord (Edit Channel → Integrations → Webhooks → New Webhook →
+   *Copy Webhook URL*), paste it into the **Connect Discord** card and press **Test & save**.
+   MonitorApp sends a test message to the channel and saves the webhook once Discord takes it.
+   You can change it later in Settings.
 5. Click **New task**, choose a store, fill in the URL and press **Add task**. It starts right away.
 
-Keep the black console window open while monitoring: closing it stops the monitors.
-To open the dashboard again, run `run.bat` again or browse to <http://127.0.0.1:8686>.
+Keep the black console window open while monitoring: closing it stops the monitors (what they
+have seen is saved first, and alerts still waiting for Discord are sent on the next start).
+One copy of MonitorApp runs per `data/` folder: running `run.bat` again while it runs just opens
+its window again. You can also browse to the address shown in the console (normally
+<http://127.0.0.1:8686>).
 
 **macOS / Linux:** `./run.sh` does the same.
 **Manual:** `py -m pip install -r requirements.txt` then `py main.py`.
@@ -56,18 +61,25 @@ Command-line options: `--port 8686`, `--data-dir PATH`, `--no-window` (server on
   rate-limits by IP. With a proxy list you can go much faster, because each request uses
   the next proxy.
 - **Getting 429 / 430 errors?** Make sure Settings → Monitoring shows `curl_cffi` as
-  installed. If it doesn't, run `.venv\Scripts\python -m pip install curl_cffi` in this
-  folder (or `py -m pip install curl_cffi` if you run `py main.py` yourself).
+  installed. If it doesn't, close MonitorApp and start `run.bat` again: it retries the install.
+  If that still fails, Settings shows the command to run in this folder for the Python that
+  MonitorApp uses (with `run.bat`: `.venv\Scripts\python -m pip install curl_cffi`).
 - **Keywords** (Shopify, Rockstar): `+dunk, +low, -kids` means the title must contain "dunk" and "low"
-  but not "kids". `jordan|dunk` means either. Leave it empty to watch everything.
+  but not "kids" (`+dunk +low -kids` works too). `jordan|dunk` means either, `jordan+retro` means
+  both. Wanted words also match inside longer words (`boost` finds "Ultraboost"); `-` words only
+  match the start of a word. Leave it empty to watch everything.
 - **First check is silent**: a new task records what's already in the store and only alerts
-  on changes after that.
+  on changes after that. Editing what a task watches starts it over the same way.
+- **Alerts not reaching Discord?** The Tasks page shows a red banner with Discord's reason, and
+  the alerts it missed are marked "Not sent to Discord" in Activity. Fix the webhook in
+  Settings and press **Send test**.
 
 ## Your data
 
 Everything lives in the `data/` folder next to `main.py`: `settings.json` (includes your
 webhook), `tasks.json`, `proxies.json`, `alerts.json`, `state/` (what each task has
-seen) and `logs/monitorapp.log`. Delete a file in `state/` to make that task re-baseline.
+seen) and `logs/monitorapp.log`. To make a task forget what it has seen and record the store
+again from scratch (without alerts), open it and press **Reset what this task has seen**.
 The dashboard only listens on `127.0.0.1`, so other devices on your network can't reach it.
 
 ## Development

@@ -51,6 +51,10 @@ KNOWN_LOCALES = ("en", "ar", "cs", "da", "de", "es", "es-419", "fi", "fr", "fr-C
 DATA_HEADERS = {"x-nextjs-data": "1", "Accept": "application/json"}
 NEW_PAGES_FETCHED_PER_CHECK = 20   # brand-new sitemap pages loaded straight away
 MAX_ALERTS_PER_CHECK = 50          # guards the channel if the store's data ever changes shape
+PRICE_SUMMARY_AFTER = 10           # more products than this changing price in one check (a sale): one alert
+SUMMARY_LISTED = 20                # products named in that one alert
+MAX_SKU_LINES = 30                 # sizes/editions listed in one alert before "… +N more"
+BASELINE_SITEMAP_TRIES = 3         # checks the baseline waits for the sitemap before finishing without it
 PRODUCT_PAGE_TYPES = {"MerchandiseProductDetailPage": "merchandise", "ProductDetailPage": "game"}
 
 # Which toggle turns each event on or off. A new sitemap page is sent as kind "new"
@@ -67,6 +71,9 @@ EVENT_TOGGLES = {
 # SKU alerts that carry a thumbnail; price and sold-out alerts go without, as in the
 # original monitor. New-product alerts always have one.
 SKU_IMAGE_KINDS = {"new_variant", "restock", "low_stock"}
+# SKU changes are sent grouped (one alert per product and kind) in this order, so the
+# per-check limit never holds back a restock for the sake of a price change.
+SKU_ALERT_ORDER = ("new_variant", "restock", "low_stock", "price", "sold_out")
 
 _BUILD_ID_RE = re.compile(rb'"buildId"\s*:\s*"([^"]+)"')
 _LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>")
@@ -95,7 +102,8 @@ class RockstarMonitor(BaseMonitor):
     fields = [
         Field("keywords", "Keywords", kind="keywords", placeholder="hoodie, -kids, gta vi|vice",
               help="Leave empty to watch everything. Separate terms with commas: +word (or just word) must "
-                   "appear, -word must not, a|b means either. Matches product and size/edition names."),
+                   "appear, -word must not, a|b means either, a+b means both. Matches product and "
+                   "size/edition names."),
         Field("alert_new", "New products", kind="toggle", default=True),
         Field("alert_variant", "New variants", kind="toggle", default=True,
               help="A new size, platform or edition of a product that was already in the store."),
@@ -105,7 +113,8 @@ class RockstarMonitor(BaseMonitor):
         Field("alert_low_stock", "Low stock", kind="toggle", default=True,
               help="Sent once when stock drops to the threshold or below. It is sent again only after "
                    "stock recovers well above the threshold or the item sells out and restocks."),
-        Field("alert_price", "Price changes", kind="toggle", default=True),
+        Field("alert_price", "Price changes", kind="toggle", default=True,
+              help="One alert per product, for sizes you can buy. A store-wide sale comes as a single message."),
         Field("alert_soldout", "Sold out", kind="toggle", default=False),
         Field("low_stock_threshold", "Low stock at", kind="number", default=10, min=1, max=1000,
               help="Items with this many left or fewer count as low stock."),
@@ -182,6 +191,9 @@ class RockstarMonitor(BaseMonitor):
         self._changed = False
         self._sent = 0
         self._suppressed = 0
+        # SKU changes found this check, sent together at its end: (item id, kind) ->
+        # {"name": product name, "events": [(snapshot, detail line)]}
+        self._pending: dict[tuple[str, str], dict] = {}
 
     @property
     def baseline(self) -> bool:
@@ -193,9 +205,12 @@ class RockstarMonitor(BaseMonitor):
         self._build_id_checked = False
         self._changed = False
         self._sent = self._suppressed = 0
+        self._pending = {}
         try:
             self._check()
         finally:
+            # Also when the check failed half-way: what it found is already saved as seen.
+            self._flush_pending()
             if self._suppressed:
                 self.log(f"{self._suppressed} more changes were found in this check but not sent, to avoid "
                          f"flooding your channel (limit {MAX_ALERTS_PER_CHECK} per check)", "warning")
@@ -212,11 +227,22 @@ class RockstarMonitor(BaseMonitor):
         skip |= self._poll_new_pages(skip)
         self._poll_rotation(skip, load_all=baseline and bool(self.opts["baseline_full"]))
         if baseline:
-            self._finish_baseline()
+            tries = int(self.state.get("baseline_tries") or 0) + 1
+            self.state["baseline_tries"] = tries
+            self._changed = True
+            if self.state["sitemap"] or tries >= BASELINE_SITEMAP_TRIES:
+                self._finish_baseline()
+            else:
+                # Without the sitemap, products a failed collection shows next time would look new.
+                self.log("The sitemap didn't load, so alerts stay off until it does (or for at most "
+                         f"{BASELINE_SITEMAP_TRIES - tries} more checks): old products could otherwise look new",
+                         "warning")
         self._show_status()
 
     # --- sitemap ---------------------------------------------------------------------
     def _sitemap_due(self) -> bool:
+        if not self.state["sitemap"]:
+            return True  # never loaded yet: try again on every check
         last = int(self.state.get("last_sitemap_ms") or 0)
         return now_ms() - last >= int(self.opts["sitemap_interval_s"]) * 1000
 
@@ -468,24 +494,25 @@ class RockstarMonitor(BaseMonitor):
         money = _money(new["cur"], new["price"])
         if old is None:
             if new["item"] not in self._new_items:  # a whole new product was announced instead
-                self._sku_alert("new_variant", sku_id, new, [f"{money} - {stock_label(new, self.threshold)}"])
+                self._queue("new_variant", new, f"{money} - {stock_label(new, self.threshold)}", product)
             return
         was, is_now = available(old), available(new)
         if is_now and not was:
-            self._sku_alert("restock", sku_id, new, [f"{money} - {stock_label(new, self.threshold)}",
-                                                     f"was: {self._status(old)}"])
+            self._queue("restock", new, f"{money} - {stock_label(new, self.threshold)}, was: {self._status(old)}",
+                        product)
         elif was and not is_now:
-            self._sku_alert("sold_out", sku_id, new, [f"now: {self._status(new)}"])
-        self._track_low_stock(sku_id, old, new, was and is_now)
+            self._queue("sold_out", new, self._status(new), product)
+        self._track_low_stock(sku_id, old, new, was and is_now, product)
         old_price, new_price = _num(old.get("price")), _num(new["price"])
-        if old_price is not None and new_price and abs(new_price - old_price) >= 0.005:
+        # A size that can't be bought before or after the change is no news.
+        if old_price is not None and new_price and abs(new_price - old_price) >= 0.005 and (was or is_now):
             line = f"{new['cur']} {_amount(old_price)} -> {_amount(new_price)}"
             orig = _num(new["orig"])
             if orig is not None and abs(orig - new_price) >= 0.005:
                 line += f" (orig {_amount(orig)})"
-            self._sku_alert("price", sku_id, new, [line])
+            self._queue("price", new, line, product)
 
-    def _track_low_stock(self, sku_id: str, old: dict, new: dict, still_available: bool) -> None:
+    def _track_low_stock(self, sku_id: str, old: dict, new: dict, still_available: bool, product: str) -> None:
         """Low stock fires once per dip below the threshold, then waits until stock is
         back above ``rearm_above`` (or the item sold out) before it can fire again.
         Stock going up is logged, so a count bouncing around is easy to explain."""
@@ -502,8 +529,8 @@ class RockstarMonitor(BaseMonitor):
         if 0 < stock <= self.threshold < old_stock and sku_id not in alerted:
             alerted[sku_id] = stock
             self._changed = True
-            self._sku_alert("low_stock", sku_id, new, [stock_label(new, self.threshold),
-                                                       f"was: {stock_label(old, self.threshold)}"])
+            self._queue("low_stock", new,
+                        f"{stock_label(new, self.threshold)}, was: {stock_label(old, self.threshold)}", product)
 
     def _status(self, snap: dict) -> str:
         """Stock label that does not call a hidden or unbuyable item "in stock"."""
@@ -514,6 +541,7 @@ class RockstarMonitor(BaseMonitor):
 
     def _finish_baseline(self) -> None:
         self.state["baseline_done"] = True
+        self.state.pop("baseline_tries", None)
         self._changed = True
         skus = self.state["skus"].values()
         in_stock = sum(1 for s in skus if s.get("physical") and available(s))
@@ -556,16 +584,54 @@ class RockstarMonitor(BaseMonitor):
         alert.add_field("Page", f"/{path}")
         self._send("new_page", alert)
 
-    def _sku_alert(self, kind: str, sku_id: str, snap: dict, lines: list[str]) -> None:
-        alert = Alert(kind=kind, title=snap["title"] or "Unnamed item", url=self._product_url(snap["item"]),
-                      price=_money(snap["cur"], snap["price"]), description="\n".join(lines),
-                      key=f"{sku_id}:{kind}")
+    def _queue(self, kind: str, snap: dict, detail: str, product: str) -> None:
+        """Note one SKU's change. They are sent at the end of the check, one alert per
+        product and kind, so a jersey restocked in six sizes is one message, not six."""
+        if self.opts[EVENT_TOGGLES[kind]]:
+            group = self._pending.setdefault((str(snap["item"]), kind), {"name": product, "events": []})
+            group["events"].append((snap, detail))
+
+    def _flush_pending(self) -> None:
+        pending, self._pending = self._pending, {}
+        for kind in SKU_ALERT_ORDER:
+            groups = [(item_id, group) for (item_id, k), group in pending.items() if k == kind]
+            if kind == "price" and len(groups) > PRICE_SUMMARY_AFTER:
+                self._send("price", self._price_summary(groups))  # a sale: one message, not one per product
+                continue
+            for item_id, group in groups:
+                self._send(kind, self._product_alert(item_id, kind, group))
+
+    def _item_name(self, item_id: str, group: dict) -> str:
+        return (self.state["items"].get(item_id) or {}).get("name") or group["name"]
+
+    def _product_alert(self, item_id: str, kind: str, group: dict) -> Alert:
+        name = self._item_name(item_id, group)
+        snaps = [snap for snap, _ in group["events"]]
+        lines = []
+        for snap, detail in group["events"]:
+            label = str(snap["size"]).upper() if snap["size"] else snap["title"]
+            lines.append(detail if label in ("", name) else f"{label}: {detail}")
+        alert = Alert(kind=kind, title=name, url=self._product_url(item_id), price=_price_range(snaps),
+                      description="\n".join(_cap_lines(lines)), key=f"{item_id}:{kind}")
         if kind in SKU_IMAGE_KINDS:
-            alert.image = _image_url(snap["img"])
-        alert.add_field("Stock", self._status(snap))
-        alert.add_field("Size", str(snap["size"] or "").upper())
-        alert.add_field("Platform", _platform(snap))
-        self._send(kind, alert)
+            alert.image = _image_url(snaps[0]["img"])
+        alert.add_field("Stock", self._item_stock(item_id))
+        alert.add_field("Platform", ", ".join(dict.fromkeys(p for p in map(_platform, snaps) if p)))
+        return alert
+
+    def _price_summary(self, groups: list[tuple[str, dict]]) -> Alert:
+        lines = [f"[{self._item_name(item_id, group)}]({self._product_url(item_id)}): {group['events'][0][1]}"
+                 for item_id, group in groups[:SUMMARY_LISTED]]
+        if len(groups) > SUMMARY_LISTED:
+            lines.append(f"… +{len(groups) - SUMMARY_LISTED} more")
+        return Alert(kind="price", title=f"Price changes on {len(groups)} products", url=f"{self.base}/",
+                     description="\n".join(lines), key="price-summary")
+
+    def _item_stock(self, item_id: str) -> str:
+        """``3/6 in stock``: how many of a product's sizes or editions can be bought."""
+        snaps = [s for s in self.state["skus"].values()
+                 if s.get("item") == item_id and (s.get("physical") or self.include_digital)]
+        return f"{sum(1 for s in snaps if available(s))}/{len(snaps)} in stock" if snaps else ""
 
     def _send(self, event: str, alert: Alert) -> None:
         if not self.opts[EVENT_TOGGLES[event]]:
@@ -800,6 +866,12 @@ def _image_url(img: Any) -> str:
     if img.startswith("//"):
         return f"https:{img}"
     return img if img.startswith(("http://", "https://")) else ""
+
+
+def _cap_lines(lines: list[str]) -> list[str]:
+    if len(lines) <= MAX_SKU_LINES:
+        return lines
+    return lines[:MAX_SKU_LINES] + [f"… +{len(lines) - MAX_SKU_LINES} more"]
 
 
 def _plural(count: int, word: str) -> str:

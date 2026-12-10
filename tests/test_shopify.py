@@ -3,11 +3,15 @@ format, all against a fake store on 127.0.0.1."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
-from monitorapp.http import HAVE_CURL_CFFI, RateLimited
-from monitorapp.monitors import MonitorError
+from monitorapp.engine import Engine
+from monitorapp.http import HAVE_CURL_CFFI, HttpError, RateLimited
+from monitorapp.monitors import MonitorError, shopify
 from monitorapp.monitors.shopify import FORGET_MISSING_AFTER_MS, ShopifyMonitor
+from monitorapp.storage import Storage
 from tests.fake_shopify import FakeShopify, make_product
 from tests.helpers import make_ctx, serve
 
@@ -102,6 +106,30 @@ def test_store_name_comes_from_meta_json_and_is_remembered():
         assert not any(path.startswith("/meta.json") for path in store.requests)
 
 
+def test_prices_are_shown_in_the_store_currency():
+    store = FakeShopify([make_product(1)], currency="GBP")
+    with serve(store.handle) as base:
+        monitor, cap = start(base, alert_price=True)
+        monitor.check()
+        assert monitor.state["currency"] == "GBP"
+        store.products.append(make_product(2, price="120"))
+        store.product(1)["variants"][0]["price"] = "95.5"
+        monitor.check()
+    price, new = cap.alerts
+    assert (price.kind, new.kind) == ("price", "new")
+    assert new.price == "GBP 120.00"
+    assert price.price == "GBP 95.50 – GBP 150.00"
+    assert field(price, "Price Changes")["value"] == "8: ~~GBP 150.00~~ -> **GBP 95.50**"
+
+
+def test_currency_is_looked_up_for_tasks_saved_with_only_a_name():
+    store = FakeShopify([make_product(1)], currency="EUR")
+    with serve(store.handle) as base:
+        monitor, _ = start(base, {"name": "Saved Name"})
+        monitor.check()
+    assert monitor.state["currency"] == "EUR" and monitor.state["name"] == "Saved Name"
+
+
 def test_store_name_falls_back_to_the_domain():
     store = FakeShopify([make_product(1)], name=None)
     with serve(store.handle) as base:
@@ -150,14 +178,84 @@ def test_404_means_not_a_shopify_store():
             monitor.check()
 
 
-def test_password_page_is_reported():
+def test_a_store_on_its_password_page_is_waited_for_without_errors():
+    store = FakeShopify([make_product(1, "Old Tee")])
+    store.mode = "password"
+    with serve(store.handle) as base:
+        monitor, cap = start(base)
+        monitor.check()   # no exception: the engine keeps its normal pace and shows no error
+        monitor.check()
+        assert cap.status == "Mock & Co: password page up · waiting for it to open"
+        assert monitor.state["password_up"] and "seeded" not in monitor.state
+        assert [m for _, m in cap.logs if "password page" in m] == [
+            "Mock & Co is on its password page. You'll get an alert when it opens."]
+        store.mode = "ok"
+        monitor.check()
+        monitor.check()
+    [alert] = cap.alerts   # the store opening; without + keywords the products are recorded silently
+    assert (alert.kind, alert.title, alert.url, alert.key) == (
+        "available", "Mock & Co is open (password page removed)", base, "store-open")
+    assert field(alert, "Products live")["value"] == "1"
+    assert field(alert, "Newest")["value"] == f"[Old Tee]({base}/products/air-test-1)"
+    assert alert.links == [{"label": "Store", "url": base}, {"label": "Cart", "url": f"{base}/cart"}]
+    assert monitor.state["seeded"] and "password_up" not in monitor.state
+    assert cap.status == "Watching 1 product on Mock & Co"
+
+
+def test_a_drop_behind_the_password_page_alerts_the_keyword_matches():
+    store = FakeShopify([])
+    store.mode = "password"
+    with serve(store.handle) as base:
+        monitor, cap = start(base, keywords="jordan", ping="<@&1>")
+        monitor.check()
+        store.products = [make_product(1, "Old Tee"), make_product(2, "Jordan 4 Retro"),
+                          make_product(3, "Jordan 1 Low")]
+        store.product(2)["published_at"] = "2026-12-10T10:00:00-05:00"
+        store.product(3)["published_at"] = "2026-12-10T11:00:00-05:00"
+        store.mode = "ok"
+        monitor.check()
+        monitor.check()
+    assert [(a.kind, a.title) for a in cap.alerts] == [
+        ("available", "Mock & Co is open (password page removed)"), ("new", "Jordan 4 Retro"),
+        ("new", "Jordan 1 Low")]
+    assert all(a.content == "<@&1>" for a in cap.alerts)
+    opened = cap.alerts[0]
+    assert field(opened, "Products live")["value"] == "3"
+    assert field(opened, "Newest matching")["value"] == (
+        f"[Jordan 1 Low]({base}/products/air-test-3)\n[Jordan 4 Retro]({base}/products/air-test-2)")
+    assert len(monitor.state["products"]) == 3
+
+
+def test_a_store_that_locks_and_reopens_alerts_the_opening_and_its_new_products():
+    store = FakeShopify([make_product(1)])
+    with serve(store.handle) as base:
+        monitor, cap = start(base)
+        monitor.check()
+        store.mode = "password"
+        monitor.check()
+        store.products.append(make_product(2, "Fresh Drop"))
+        store.mode = "ok"
+        monitor.check()
+    assert [(a.kind, a.title) for a in cap.alerts] == [
+        ("available", "Mock & Co is open (password page removed)"), ("new", "Fresh Drop")]
+
+
+def test_a_locked_store_keeps_its_task_running_without_errors(tmp_path):
     store = FakeShopify([make_product(1)])
     store.mode = "password"
     with serve(store.handle) as base:
-        monitor, _ = start(base)
-        with pytest.raises(MonitorError, match="password protected"):
-            monitor.check()
-    assert "seeded" not in monitor.state
+        eng = Engine(Storage(tmp_path / "data"))
+        try:
+            [task] = eng.create_tasks({"type": "shopify", "config": {"url": base, "page_delay_ms": 0},
+                                       "delay_ms": 1000, "start": True})
+            deadline = time.monotonic() + 10
+            while not eng.get_task(task["id"])["checks"] and time.monotonic() < deadline:
+                time.sleep(0.02)
+            view = eng.get_task(task["id"])
+        finally:
+            eng.shutdown(timeout=2)
+    assert view["checks"] >= 1 and view["errors"] == 0
+    assert view["status"] == "running" and "password page up" in view["status_text"]
 
 
 def test_bot_wall_page_is_reported():
@@ -177,6 +275,51 @@ def test_429_raises_rate_limited_for_the_engine():
         with pytest.raises(RateLimited) as err:
             monitor.check()
     assert err.value.status == 429 and err.value.retry_after == 7
+    assert len(store.feed_requests()) == 1   # page 1 is left to the engine's back-off
+
+
+@pytest.fixture
+def quick_page_retries(monkeypatch):
+    monkeypatch.setattr(shopify, "PAGE_RETRY_MIN_WAIT_S", 0.0)
+
+
+def test_a_throttled_later_page_is_retried_in_place(quick_page_retries):
+    store = FakeShopify([make_product(i) for i in range(1, 601)])
+    store.fail_pages[3] = [429, 503]
+    with serve(store.handle) as base:
+        monitor, cap = start(base)
+        monitor.check()
+    assert [q["page"] for q in store.feed_requests()] == ["1", "2", "3", "3", "3"]
+    assert monitor.state["seeded"] and len(monitor.state["products"]) == 600
+    assert [m for _, m in cap.logs if m.startswith("Page 3 of Mock & Co: HTTP 429")]
+
+
+def test_page_one_changes_are_still_reported_when_a_later_page_keeps_failing(quick_page_retries):
+    store = FakeShopify([make_product(i) for i in range(1, 601)])
+    with serve(store.handle) as base:
+        monitor, cap = start(base)
+        monitor.check()
+        store.products.insert(0, make_product(9000, "Brand New Dunk"))
+        store.fail_pages[3] = [429] * 3
+        with pytest.raises(RateLimited):
+            monitor.check()
+        assert cap.kinds() == ["new"] and cap.alerts[0].title == "Brand New Dunk"
+        assert not any("missing_since" in snap for snap in monitor.state["products"].values())
+        monitor.check()   # the page loads again: nothing is alerted twice
+    assert cap.kinds() == ["new"]
+
+
+def test_the_first_scan_must_be_complete_before_anything_is_recorded(quick_page_retries):
+    store = FakeShopify([make_product(i) for i in range(1, 601)])
+    store.fail_pages[2] = [404]
+    with serve(store.handle) as base:
+        monitor, _ = start(base)
+        with pytest.raises(MonitorError, match="404"):
+            monitor.check()
+        store.fail_pages[2] = [500] * 3
+        with pytest.raises(HttpError):
+            monitor.check()
+    assert "seeded" not in monitor.state and "products" not in monitor.state
 
 
 # --- alerts --------------------------------------------------------------------------------

@@ -6,7 +6,7 @@ import { breakable, h, iconButton, openDrawer, relTime, replaceContent, setRelTi
 import { fmtDuration, fmtNumber, plural } from '../format.js';
 import { icon } from '../icons.js';
 import { logLine } from './log-line.js';
-import { deleteTask, duplicateTask, toggleTask } from './task-actions.js';
+import { deleteTask, duplicateTask, resetTaskState, toggleTask } from './task-actions.js';
 import { openTaskEditor } from './task-editor.js';
 
 const LOG_LINES = 300;
@@ -30,8 +30,9 @@ export function openTaskDrawer(taskId) {
   const actions = h('div', { class: 'drawer-actions' },
     toggleBtn,
     h('button', { type: 'button', class: 'btn', onclick: () => current() && openTaskEditor({ task: current() }) }, icon('edit'), 'Edit'),
-    h('button', { type: 'button', class: 'btn', onclick: async () => {
-      const copy = current() && await duplicateTask(current());
+    h('button', { type: 'button', class: 'btn', onclick: async (event) => {
+      if (event.detail > 1 || !current()) return; // a double-click makes one copy, not two
+      const copy = await duplicateTask(current());
       if (copy) openTaskDrawer(copy.id);
     } }, icon('copy'), 'Duplicate'),
     h('div', { class: 'footer-spacer' }),
@@ -49,11 +50,14 @@ export function openTaskDrawer(taskId) {
   const lastCheck = relTime(null, 'mini-value');
   const started = relTime(null, 'mini-value');
   const mini = (label, value) => h('div', { class: 'mini-stat' }, h('div', { class: 'mini-label' }, label), value);
+  const discordText = h('span');
+  const discordNote = h('div', { class: 'drawer-note is-bad', hidden: true }, icon('discord', { size: 15 }), discordText);
   const stats = h('section', { class: 'drawer-section' },
     h('div', { class: 'drawer-status' }, pill, statusText),
     h('div', { class: 'mini-stats' },
       mini('Checks', checksEl), mini('Alerts', alertsEl), mini('Errors', errorsEl),
-      mini('Last check', lastCheck), mini('Response time', latencyEl), mini('Started', started)));
+      mini('Last check', lastCheck), mini('Response time', latencyEl), mini('Started', started)),
+    discordNote);
 
   const errorMsg = h('div', { class: 'error-box-msg' });
   const errorTime = relTime(null);
@@ -64,14 +68,28 @@ export function openTaskDrawer(taskId) {
   const settingsList = h('dl', { class: 'detail-list' });
   const settings = h('section', { class: 'drawer-section' }, h('h3', { class: 'section-title' }, 'Settings'), settingsList);
 
+  const resetBtn = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => current() && resetTaskState(current()) },
+    icon('refresh', { size: 14 }), 'Reset what this task has seen');
+  const memory = h('section', { class: 'drawer-section' },
+    h('h3', { class: 'section-title' }, 'Start over'),
+    h('p', { class: 'drawer-help' }, 'The task remembers what it has already seen, so restarts never ping old products. Reset it to record the store again from scratch, without alerts.'),
+    resetBtn);
+
   // --- live log -------------------------------------------------------------------------
   const logBox = h('div', { class: 'console console-compact', role: 'log', 'aria-live': 'off' },
     h('div', { class: 'console-empty' }, 'Loading log…'));
   const logSection = h('section', { class: 'drawer-section drawer-log' },
     h('h3', { class: 'section-title' }, 'Live log'), logBox);
   let lastLogId = 0;
+  let pendingLive = null; // live lines that arrive while the history is loading
+  let loadSeq = 0;
   const appendLogs = (entries) => {
-    const fresh = entries.filter((e) => e.task_id === taskId && e.id > lastLogId);
+    const mine = entries.filter((e) => e.task_id === taskId);
+    if (pendingLive) {
+      pendingLive.push(...mine);
+      return;
+    }
+    const fresh = mine.filter((e) => e.id > lastLogId);
     if (!fresh.length) return;
     logBox.querySelector('.console-empty')?.remove();
     const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 32;
@@ -80,16 +98,28 @@ export function openTaskDrawer(taskId) {
     while (logBox.childElementCount > LOG_LINES) logBox.firstElementChild.remove();
     if (atBottom) logBox.scrollTop = logBox.scrollHeight;
   };
-  api.get(`/api/logs?task_id=${encodeURIComponent(taskId)}&limit=${LOG_LINES}`).then((entries) => {
-    logBox.replaceChildren();
-    if (!entries.length) logBox.append(h('div', { class: 'console-empty' }, 'Nothing logged yet. Start the task to see what it does.'));
-    appendLogs(entries);
-    logBox.scrollTop = logBox.scrollHeight;
-  }).catch((err) => {
-    logBox.replaceChildren(h('div', { class: 'console-empty' }, err.message));
-  });
+  /** (Re)load the history, merged by id with live lines that arrive meanwhile. Also after a
+   * reconnect: the app may have restarted, and its log ids with it. */
+  const loadHistory = () => {
+    const seq = ++loadSeq;
+    pendingLive = [];
+    const done = (entries, message = '') => {
+      if (seq !== loadSeq) return; // a newer load replaced this one
+      const byId = new Map([...entries, ...pendingLive].map((e) => [e.id, e]));
+      pendingLive = null;
+      lastLogId = 0;
+      logBox.replaceChildren();
+      const all = [...byId.values()].sort((a, b) => a.id - b.id).slice(-LOG_LINES);
+      if (!all.length) logBox.append(h('div', { class: 'console-empty' }, message || 'Nothing logged yet. Start the task to see what it does.'));
+      appendLogs(all);
+      logBox.scrollTop = logBox.scrollHeight;
+    };
+    api.get(`/api/logs?task_id=${encodeURIComponent(taskId)}&limit=${LOG_LINES}`)
+      .then((entries) => done(entries), (err) => done([], err.message));
+  };
+  loadHistory();
 
-  drawer.el.append(header, actions, h('div', { class: 'drawer-body' }, stats, errorBox, logSection, settings));
+  drawer.el.append(header, actions, h('div', { class: 'drawer-body' }, stats, errorBox, logSection, settings, memory));
 
   // --- updates --------------------------------------------------------------------------
   let settingsKey = '';
@@ -111,6 +141,9 @@ export function openTaskDrawer(taskId) {
     setText(alertsEl, fmtNumber(task.alerts));
     setText(errorsEl, fmtNumber(task.errors));
     errorsEl.classList.toggle('is-bad', task.errors > 0);
+    const undelivered = task.discord_failures || 0;
+    discordNote.hidden = undelivered === 0;
+    setText(discordText, undelivered ? `${plural(undelivered, 'alert')} couldn’t be sent to Discord. The live log below says why.` : '');
     setText(latencyEl, task.latency_ms != null ? `${fmtNumber(task.latency_ms)} ms` : '—');
     setRelTime(lastCheck, task.last_check);
     setRelTime(started, task.running ? task.started_at : null);
@@ -136,7 +169,14 @@ export function openTaskDrawer(taskId) {
     }),
     store.on('proxies', () => current() && render(current())),
     store.on('logs', ({ added }) => appendLogs(added)),
-    store.on('reset', () => (current() ? render(current()) : drawer.close())),
+    store.on('reset', () => {
+      if (!current()) {
+        drawer.close();
+        return;
+      }
+      render(current());
+      loadHistory();
+    }),
   ];
   drawer.onClose = () => unsubscribe.forEach((off) => off());
   return drawer;

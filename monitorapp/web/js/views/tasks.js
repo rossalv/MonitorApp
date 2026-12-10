@@ -2,7 +2,7 @@
 // Rows are created once per task and patched in place on every update.
 
 import { api } from '../api.js';
-import { store } from '../store.js';
+import { ALERT_LIMIT, store } from '../store.js';
 import {
   emptyState, h, iconButton, pageHeader, relTime, setLabel, setRelTime, setStatusPill, setText, setTip, statusPill,
   toast, typeBadge, withBusy,
@@ -28,6 +28,7 @@ export function createTasksView() {
 
   const stats = createStats();
   const setup = createDiscordSetup();
+  const discordBanner = createDiscordBanner();
 
   // --- toolbar ------------------------------------------------------------------------
   const search = h('input', { type: 'search', class: 'input', placeholder: 'Search tasks', 'aria-label': 'Search tasks',
@@ -98,7 +99,7 @@ export function createTasksView() {
   const listArea = h('div', { class: 'task-area' }, table, noMatches);
 
   const el = h('section', { class: 'page page-tasks', 'aria-label': 'Tasks' },
-    header, stats.el, setup.el, toolbar, listArea, empty);
+    header, discordBanner.el, stats.el, setup.el, toolbar, listArea, empty);
 
   // Clicks and keys on rows are handled once, here.
   body.addEventListener('click', (event) => {
@@ -110,7 +111,7 @@ export function createTasksView() {
     if (event.target.closest('.cell-check')) return; // checkbox handles itself
     if (action === 'toggle') toggleTask(task);
     else if (action === 'edit') openTaskEditor({ task });
-    else if (action === 'duplicate') duplicateTask(task);
+    else if (action === 'duplicate') { if (event.detail <= 1) duplicateTask(task); } // a double-click makes one copy
     else if (action === 'delete') deleteTask(task);
     else if (!event.target.closest('button, a, input')) openTaskDrawer(task.id);
   });
@@ -309,8 +310,13 @@ export function createTasksView() {
   store.on('alerts', () => stats.update());
   store.on('alerts-cleared', () => stats.update());
   store.on('settings', () => setup.update());
+  store.on('discord-health', () => {
+    discordBanner.update();
+    stats.update();
+  });
   render();
   setup.update();
+  discordBanner.update();
 
   return {
     el,
@@ -404,8 +410,12 @@ function createStats() {
     setText(running.sub, total ? (active ? `${plural(active, 'task')} watching stores` : 'All tasks are stopped') : 'No tasks yet');
     runningBar.style.width = `${total ? (active / total) * 100 : 0}%`;
 
+    // Only the latest ALERT_LIMIT alerts are kept: if all of them are from today, there were more.
     const today = store.alerts.filter((a) => isToday(a.ts)).length;
-    setText(alerts.value, fmtNumber(today));
+    const oldest = store.alerts[store.alerts.length - 1];
+    const capped = store.alerts.length >= ALERT_LIMIT && Boolean(oldest) && isToday(oldest.ts);
+    setText(alerts.value, capped ? `${fmtNumber(today)}+` : fmtNumber(today));
+    setTip(alerts.value, capped ? `Only the latest ${fmtNumber(ALERT_LIMIT)} alerts are kept` : '');
     if (store.alerts.length) {
       setRelTime(lastAlert, store.alerts[0].ts);
       if (!alerts.sub.contains(lastAlert)) alerts.sub.replaceChildren('Last one ', lastAlert);
@@ -416,10 +426,35 @@ function createStats() {
     setText(checks.value, fmtNumber(tasks.reduce((sum, t) => sum + (t.checks || 0), 0)));
     setText(checks.sub, 'Since MonitorApp started');
 
-    const bad = tasks.filter((t) => t.status === 'error').length;
+    const failing = tasks.filter((t) => t.status === 'error').length;
+    const discordDown = store.discordFailing();
+    const bad = failing + (discordDown ? 1 : 0);
     setText(issues.value, fmtNumber(bad));
     issues.el.classList.toggle('is-alarm', bad > 0);
-    setText(issues.sub, bad ? `${plural(bad, 'task')} ${bad === 1 ? 'keeps' : 'keep'} failing` : 'Everything looks good');
+    const notes = []; // [short, long]: both problems at once only fit in short words
+    if (failing) notes.push([`${plural(failing, 'task')} failing`, `${plural(failing, 'task')} ${failing === 1 ? 'keeps' : 'keep'} failing`]);
+    if (discordDown) notes.push(['Discord alerts failing', 'Discord isn’t receiving alerts']);
+    const both = notes.length > 1;
+    setText(issues.sub, notes.map(([short, long]) => (both ? short : long)).join(' · ') || 'Everything looks good');
+    setTip(issues.sub, both ? notes.map(([, long]) => long).join(' · ') : '');
+  }
+  return { el, update };
+}
+
+// --- "Discord isn't receiving alerts" banner ---------------------------------------------
+
+function createDiscordBanner() {
+  const reason = h('span');
+  const el = h('div', { class: 'issue-banner', role: 'alert', hidden: true },
+    icon('alert-triangle', { size: 18 }),
+    h('div', { class: 'issue-banner-text' },
+      h('strong', null, 'Discord isn’t receiving alerts', reason),
+      h('span', null, 'They still show in Activity. Check the webhook in Settings and send a test.')),
+    h('a', { class: 'btn btn-sm', href: '#/settings' }, 'Fix it in Settings'));
+  function update() {
+    const failing = store.discordFailing();
+    el.hidden = !failing;
+    setText(reason, failing && store.discordHealth.error ? `: ${store.discordHealth.error}` : '');
   }
   return { el, update };
 }
@@ -429,10 +464,9 @@ function createStats() {
 function createDiscordSetup() {
   const input = h('input', { id: 'setup-webhook', class: 'input', spellcheck: 'false', autocomplete: 'off', inputmode: 'url',
     placeholder: 'https://discord.com/api/webhooks/…', 'aria-label': 'Discord webhook URL' });
-  const result = h('div', { class: 'inline-result', 'aria-live': 'polite', hidden: true });
-  const testBtn = h('button', { type: 'button', class: 'btn' }, icon('send', { size: 14 }), 'Send test');
-  const saveBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save webhook');
-  const form = h('form', { class: 'setup-form', novalidate: true }, input, testBtn, saveBtn);
+  const result = h('div', { class: 'inline-result is-bad', 'aria-live': 'polite', hidden: true });
+  const saveBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, icon('send', { size: 14 }), 'Test & save');
+  const form = h('form', { class: 'setup-form', novalidate: true }, input, saveBtn);
   const dismiss = iconButton('x', 'Hide for now', () => {
     sessionStorage.setItem(SETUP_DISMISSED_KEY, '1');
     update();
@@ -443,42 +477,37 @@ function createDiscordSetup() {
       h('h2', { class: 'setup-title' }, 'Connect Discord'),
       h('p', { class: 'setup-text' },
         'Paste a webhook URL so alerts land in your server. To get one in Discord: ',
-        h('strong', null, 'Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL'), '.'),
+        h('strong', null, 'Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL'),
+        '. MonitorApp sends a test message and saves the webhook once Discord takes it.'),
       form, result),
     dismiss);
 
-  const showResult = (ok, message) => {
+  const showError = (message) => {
     result.hidden = false;
-    result.className = `inline-result ${ok ? 'is-ok' : 'is-bad'}`;
-    result.replaceChildren(icon(ok ? 'check-circle' : 'alert-circle', { size: 15 }), h('span', null, message));
+    result.replaceChildren(icon('alert-circle', { size: 15 }), h('span', null, message));
   };
-  testBtn.addEventListener('click', () => withBusy(testBtn, async () => {
-    if (!input.value.trim()) {
-      showResult(false, 'Paste your webhook URL first.');
-      input.focus();
-      return;
-    }
-    try {
-      const res = await api.post('/api/webhook/test', { url: input.value.trim() });
-      showResult(res.ok, res.ok ? `Test message sent. Check your Discord channel.${res.warning ? ` ${res.warning}` : ''}` : res.message);
-    } catch (err) {
-      showResult(false, err.message);
-    }
-  }));
+  // Test first and save only what works: "connected" has to be true.
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     withBusy(saveBtn, async () => {
-      if (!input.value.trim()) {
-        showResult(false, 'Paste your webhook URL first.');
+      const url = input.value.trim();
+      if (!url) {
+        showError('Paste your webhook URL first.');
         input.focus();
         return;
       }
       try {
-        const settings = await api.put('/api/settings', { webhook_url: input.value.trim() });
-        store.setSettings(settings);
-        toast('Alerts will now be sent to your Discord channel.', { title: 'Discord connected' });
+        const res = await api.post('/api/webhook/test', { url });
+        if (!res.ok) {
+          showError(`The test message didn’t go through, so the webhook wasn’t saved: ${res.message}`);
+          return;
+        }
+        result.hidden = true;
+        store.setSettings(await api.put('/api/settings', { webhook_url: url })); // hides this card
+        toast(`Test message sent and webhook saved. Alerts now go to your Discord channel.${res.warning ? ` ${res.warning}` : ''}`,
+          { title: 'Discord connected', type: res.warning ? 'warning' : 'success', timeout: 6000 });
       } catch (err) {
-        showResult(false, err.message);
+        showError(err.message);
       }
     });
   });

@@ -1,8 +1,8 @@
 // Talks to the local MonitorApp server: JSON API + Server-Sent Events.
 
-// The server refuses state-changing requests without these headers (blocks
-// other websites from driving the app through the browser).
-const WRITE_HEADERS = { 'X-MonitorApp': '1', 'Content-Type': 'application/json' };
+// The server refuses every API request without X-MonitorApp (reads too): other
+// websites can't send it, and neither can a monitor that a store redirects here.
+const HEADERS = { 'X-MonitorApp': '1' };
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -13,7 +13,10 @@ export class ApiError extends Error {
 }
 
 async function request(method, path, body) {
-  const init = { method, headers: method === 'GET' ? { Accept: 'application/json' } : { ...WRITE_HEADERS } };
+  const init = {
+    method,
+    headers: method === 'GET' ? { ...HEADERS, Accept: 'application/json' } : { ...HEADERS, 'Content-Type': 'application/json' },
+  };
   if (method !== 'GET') init.body = JSON.stringify(body ?? {});
   let response;
   try {
@@ -40,8 +43,8 @@ export const api = {
   del: (path) => request('DELETE', path),
 };
 
-const EVENT_NAMES = ['hello', 'tasks', 'tasks_removed', 'tasks_reordered', 'log', 'alert', 'alerts_cleared',
-  'settings', 'proxies'];
+const EVENT_NAMES = ['hello', 'tasks', 'tasks_removed', 'tasks_reordered', 'log', 'alert', 'alert_updated',
+  'alerts_cleared', 'settings', 'proxies', 'discord_health'];
 
 /**
  * Open the live event stream. `onEvent(name, data)` gets every event, including

@@ -7,22 +7,30 @@ import gzip
 import http.client
 import importlib
 import json
+import queue
 import socket
+import struct
+import sys
 import threading
 import time
 import zlib
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from monitorapp import APP_NAME, __version__
+from monitorapp import app as app_mod
 from monitorapp import discord
 from monitorapp import engine as engine_mod
+from monitorapp import http as http_mod
+from monitorapp import util as util_mod
 from monitorapp.discord import DiscordNotifier, build_payload, is_discord_webhook, mask_webhook
 from monitorapp.engine import MAX_DELAY_MS, ApiError, Engine
 from monitorapp.filters import KeywordFilter
-from monitorapp.http import HAVE_CURL_CFFI, HttpClient, HttpError, NetworkError, RateLimited, _decompress
+from monitorapp.http import (HAVE_CURL_CFFI, HttpClient, HttpError, NetworkError, RateLimited, _decompress,
+                             curl_cffi_install_command)
 from monitorapp.monitors import Alert, BaseMonitor, Field, MonitorError, load_plugins, register
 from monitorapp.monitors import base as monitors_base
 from monitorapp.proxies import Proxy, ProxyRotator, parse_proxy, parse_proxy_list
@@ -216,6 +224,15 @@ def test_rotator_without_proxies():
     ("+dunk\n-kids\n+low", "Dunk Low", True),               # newlines separate terms too
     ("+dunk\r\n-kids", "Dunk Low Kids", False),
     ("+, -, |, ,", "anything", True),                       # empty terms are ignored
+    # the original monitors' syntax: a + inside a term joins words, signed words need no commas
+    ("jordan+retro", "Air Jordan 4 Retro", True),
+    ("jordan+retro", "Air Jordan 4", False),
+    ("+jordan+retro, -gs", "Air Jordan 4 Retro GS", False),
+    ("+dunk +low -kids", "Nike Dunk Low Panda", True),
+    ("+dunk +low -kids", "Nike Dunk Low Kids", False),
+    ("+dunk +low -kids", "Nike Dunk High", False),
+    ("jordan|dunk -gs", "Air Jordan 1 GS", False),
+    ("t-shirt", "Logo T-Shirt", True),                      # a sign inside a word is just text
 ])
 def test_keyword_filter(keywords, text, expected):
     assert KeywordFilter.parse(keywords).matches(text) is expected
@@ -234,10 +251,22 @@ def test_keyword_filter_searches_all_given_texts():
     assert not flt.matches("Dunk Low Pro", "Nike SB", "Kids sizes")
 
 
-def test_keywords_match_whole_words_not_parts_of_words():
-    assert not KeywordFilter.parse("+dunk, +low, -kids").matches("Nike Dunk High Yellow Strike")
+@pytest.mark.parametrize("keywords, title", [
+    ("boost", "adidas Ultraboost 1.0"),
+    ("boost", "Adidas Hyperboost Euphoria"),
+    ("fifty", "New Era 59FIFTY Fitted"),
+    ("v2", "Yeezy Boost 350v2 Zebra"),
+    ("5der", "SP5DER Web Hoodie"),
+    ("dunk", "Nike Dunks"),
+])
+def test_wanted_words_match_inside_longer_words_like_the_original(keywords, title):
+    assert KeywordFilter.parse(keywords).matches(title)
+
+
+def test_unwanted_words_only_match_at_the_start_of_a_word():
     assert KeywordFilter.parse("jordan|dunk, -gs").matches("Air Jordan 1 High Kings")
-    assert KeywordFilter.parse("dunk").matches("Nike Dunks")  # word prefixes still match
+    assert not KeywordFilter.parse("jordan|dunk, -gs").matches("Air Jordan 1 GS")
+    assert not KeywordFilter.parse("dunk, -kid").matches("Dunk Low Kids")
 
 
 # =====================================================================================
@@ -404,10 +433,15 @@ class FastClock:
         time.sleep(min(seconds, 0.005))
 
 
-def notifier(*responses) -> tuple[DiscordNotifier, FakePoster, list]:
+def notifier(*responses, results: list | None = None) -> tuple[DiscordNotifier, FakePoster, list]:
+    """A notifier with a scripted poster and quick retries. Pass ``results`` to collect
+    (status, error) of every delivery outcome instead of the default failure log line."""
     logs: list[tuple[str, str]] = []
     poster = FakePoster(*responses)
-    return DiscordNotifier(log=lambda level, msg: logs.append((level, msg)), poster=poster), poster, logs
+    on_result = None if results is None else (lambda d, status, error: results.append((status, error)))
+    n = DiscordNotifier(log=lambda level, msg: logs.append((level, msg)), poster=poster, on_result=on_result)
+    n.RETRY_BASE_S = 0.02
+    return n, poster, logs
 
 
 WEBHOOK = "https://discord.com/api/webhooks/1/abc"
@@ -438,37 +472,77 @@ def test_notifier_respects_an_exhausted_rate_limit_bucket():
     assert poster.calls[1][2] - poster.calls[0][2] >= 0.29
 
 
-@pytest.mark.parametrize("status", [500, 502, 0])
-def test_notifier_retries_server_and_network_errors(monkeypatch, status):
-    clock = FastClock()
-    monkeypatch.setattr(discord, "time", clock)
-    n, poster, logs = notifier((status, {}, "Bad Gateway"), (status, {}, "Bad Gateway"))
+@pytest.mark.parametrize("status, error", [(500, "HTTP 500: Bad Gateway"), (502, "HTTP 502: Bad Gateway"),
+                                           (0, "Couldn't reach Discord (Bad Gateway)")])
+def test_notifier_retries_server_and_network_errors(status, error):
+    results: list = []
+    n, poster, logs = notifier((status, {}, "Bad Gateway"), (status, {}, "Bad Gateway"), results=results)
     n.send(WEBHOOK, {})
     wait_for(lambda: n.sent == 1)
-    assert len(poster.calls) == 3
-    assert clock.sleeps == [2, 4]  # doubling backoff
+    assert len(poster.calls) == 3 and n.failed == 0
+    gaps = [b[2] - a[2] for a, b in zip(poster.calls, poster.calls[1:])]
+    assert gaps[0] >= 0.02 and gaps[1] >= 0.04  # doubling delays
+    assert results == [("retrying", error), ("retrying", error), ("sent", "")]
     assert logs == []
 
 
-def test_notifier_gives_up_on_a_client_error_and_logs_it_once():
+def test_a_server_error_without_a_body_still_says_what_went_wrong():
+    results: list = []
+    n, poster, _ = notifier((503, {}, ""), results=results)
+    n.send(WEBHOOK, {})
+    wait_for(lambda: n.sent == 1)
+    assert results == [("retrying", "HTTP 503: Service Unavailable"), ("sent", "")]
+
+
+def test_a_discord_outage_is_retried_until_it_recovers():
+    n, poster, logs = notifier(*[(503, {}, "upstream outage")] * 5, results=[])
+    n.send(WEBHOOK, {"n": 1})
+    wait_for(lambda: n.sent == 1, timeout=10)
+    assert len(poster.calls) == 6 and n.failed == 0
+
+
+def test_an_alert_waiting_for_a_retry_does_not_hold_up_fresh_ones():
+    def poster(url, payload, timeout=15):
+        calls.append(url)
+        return (503, {}, "down") if url.endswith("/dead") else (204, {}, "")
+
+    calls: list[str] = []
+    n = DiscordNotifier(log=lambda level, msg: None, poster=poster)
+    n.RETRY_BASE_S = 60.0
+    n.send(WEBHOOK + "/dead", {})
+    n.send(WEBHOOK, {})
+    wait_for(lambda: n.sent == 1)
+    assert calls == [WEBHOOK + "/dead", WEBHOOK] and n.pending() == 1
+
+
+@pytest.mark.parametrize("status", [400, 401, 404])
+def test_notifier_gives_up_on_a_client_error_and_logs_it_once(status):
     body = json.dumps({"message": "Invalid Form Body", "code": 50035, "errors": {"embeds": "too long"}})
-    n, poster, logs = notifier((400, {}, body))
+    n, poster, logs = notifier((status, {}, body))
     n.send(WEBHOOK, {}, label="Kith task")
     wait_for(lambda: n.failed == 1)
     time.sleep(0.05)
     assert len(poster.calls) == 1 and n.sent == 0
     assert len(logs) == 1 and logs[0][0] == "error"
-    assert "for Kith task" in logs[0][1] and "HTTP 400: Invalid Form Body" in logs[0][1]
+    assert "for Kith task" in logs[0][1] and f"HTTP {status}: Invalid Form Body" in logs[0][1]
 
 
-def test_notifier_gives_up_after_max_attempts(monkeypatch):
-    clock = FastClock()
-    monkeypatch.setattr(discord, "time", clock)
-    n, poster, logs = notifier(*[(503, {}, "unavailable")] * 10)
+def test_notifier_gives_up_once_the_retry_window_is_over():
+    n, poster, logs = notifier(*[(503, {}, "unavailable")] * 1000)
+    n.RETRY_FOR_S = 0.15
     n.send(WEBHOOK, {}, label="T")
     wait_for(lambda: n.failed == 1)
-    assert len(poster.calls) == DiscordNotifier.MAX_ATTEMPTS
-    assert [lvl for lvl, _ in logs] == ["error"] and "HTTP 503" in logs[0][1]
+    assert len(poster.calls) > 2 and n.pending() == 0
+    assert [lvl for lvl, _ in logs] == ["error"] and "HTTP 503" in logs[0][1] and "gave up" in logs[0][1]
+
+
+def test_a_429_that_keeps_coming_back_counts_as_failing():
+    results: list = []
+    limited = (429, {}, json.dumps({"retry_after": 0.01}))
+    n, poster, _ = notifier(*[limited] * DiscordNotifier.MAX_RATE_LIMITS, results=results)
+    n.send(WEBHOOK, {})
+    wait_for(lambda: n.sent == 1)
+    assert results == [("retrying", "Discord keeps rate-limiting this webhook"), ("sent", "")]
 
 
 def test_notifier_survives_a_crashing_poster():
@@ -476,7 +550,30 @@ def test_notifier_survives_a_crashing_poster():
     n.send(WEBHOOK, {"n": 1})
     n.send(WEBHOOK, {"n": 2})
     wait_for(lambda: n.sent == 1)
-    assert n.failed == 1 and logs == [("error", "Discord: unexpected error: boom")]
+    assert n.failed == 1 and logs == [("error", "Discord webhook failed: Unexpected error: RuntimeError: boom")]
+
+
+def test_flush_sends_what_is_queued_before_quitting():
+    n, poster, _ = notifier((429, {}, json.dumps({"retry_after": 0.3})))
+    n.send(WEBHOOK, {"n": 1})
+    n.send(WEBHOOK, {"n": 2})
+    assert n.flush(5) == []
+    assert n.sent == 2 and [c[1] for c in poster.calls] == [{"n": 1}, {"n": 1}, {"n": 2}]
+
+
+def test_flush_returns_what_could_not_be_sent_in_time():
+    n, poster, _ = notifier(*[(503, {}, "down")] * 100)
+    n.RETRY_BASE_S = 60.0
+    n.send(WEBHOOK, {"n": 1}, label="T", meta={"alert_id": 7})
+    wait_for(lambda: poster.calls)
+    n.send(WEBHOOK, {"n": 2})
+    left = n.flush(0.3)
+    assert [(d["payload"], d["label"], d["meta"]) for d in left] == [({"n": 1}, "T", {"alert_id": 7}),
+                                                                    ({"n": 2}, "", {})]
+    assert all(isinstance(d["created"], int) for d in left)
+    n.send(WEBHOOK, {"n": 3})
+    time.sleep(0.1)
+    assert len(poster.calls) == 3  # retried both once while quitting, then nothing more
 
 
 def test_send_now(monkeypatch):
@@ -704,6 +801,54 @@ def test_socks_proxies_need_curl_cffi_with_urllib():
         client.get("http://shop.invalid/")
 
 
+@BACKENDS
+def test_a_site_cannot_redirect_a_monitor_to_this_computer(web, prefer, monkeypatch):
+    # Pretend 127.0.0.1 is a remote store and "localhost" is this computer (where the
+    # app's API, with the webhook URL and proxy passwords, listens).
+    monkeypatch.setattr(http_mod, "_is_loopback_host", lambda host: host == "localhost")
+    port = web.rsplit(":", 1)[1]
+    with serve(lambda h: (302, {"Location": f"http://localhost:{port}/echo"}, b"")) as store:
+        with pytest.raises(HttpError, match=r"Refused a redirect from .* to this computer \(localhost:"):
+            HttpClient(prefer=prefer, timeout=5).get(f"{store}/product")
+
+
+@pytest.mark.parametrize("host, loopback", [
+    ("localhost", True), ("app.localhost", True), ("127.0.0.1", True), ("127.1", True), ("2130706433", True),
+    ("::1", True), ("::ffff:127.0.0.1", True), ("0.0.0.0", True), ("example.com", False), ("10.0.0.1", False),
+    ("", False), (None, False)])
+def test_loopback_hosts(host, loopback):
+    assert http_mod._is_loopback_host(host) is loopback
+
+
+@BACKENDS
+def test_lone_surrogates_in_a_stores_json_are_replaced(prefer):
+    body = b'{"name": "Test Store \\ud83d", "pair": "\\ud83d\\ude00", "list": [{"\\udc00k": "v"}]}'
+    with serve(lambda h: (200, {"Content-Type": "application/json"}, body)) as base:
+        data = HttpClient(prefer=prefer, timeout=5).get(base).json()
+    assert data == {"name": "Test Store \ufffd", "pair": "\U0001f600", "list": [{"\ufffdk": "v"}]}
+
+
+def test_json_files_survive_lone_surrogates(tmp_path):
+    path = tmp_path / "x.json"
+    util_mod.write_json(path, {"t": "half an emoji \ud83d", "e": "é"})
+    assert util_mod.read_json(path, None) == {"t": "half an emoji \ud83d", "e": "é"}
+    util_mod.write_json(path, {"e": "é"})
+    assert "é" in path.read_text("utf-8")  # still readable when it can be
+    assert [p.name for p in tmp_path.iterdir()] == ["x.json"]  # no temp file left behind
+
+
+@pytest.mark.parametrize("platform, prefix, executable, expected", [
+    ("win32", "/app/.venv", "/app/.venv/Scripts/python.exe", r".venv\Scripts\python -m pip install curl_cffi"),
+    ("darwin", "/app/.venv", "/app/.venv/bin/python", ".venv/bin/python -m pip install curl_cffi"),
+    ("win32", "/py", "/py/python.exe", "py -m pip install curl_cffi"),
+    ("linux", "/usr", "/usr/bin/python3", "python3 -m pip install curl_cffi"),
+    ("win32", "/my env", "/my env/Scripts/python.exe", '"/my env/Scripts/python.exe" -m pip install curl_cffi'),
+])
+def test_the_curl_cffi_install_command_targets_the_running_python(platform, prefix, executable, expected):
+    base = "/py" if platform == "win32" else "/usr"
+    assert curl_cffi_install_command(platform, prefix, base, executable, "/app") == expected
+
+
 # =====================================================================================
 # engine
 # =====================================================================================
@@ -711,7 +856,8 @@ EVENTS: list[tuple[str, str]] = []
 
 
 class DummyMonitor(BaseMonitor):
-    """check() counts in its state and alerts on the 2nd check; it can be told to fail."""
+    """check() counts in its state and alerts on the 2nd check; it can be told to fail,
+    or to be slow (an in-flight request that ignores Stop) from a given check on."""
 
     type_id = "dummy_test"
     name = "Dummy"
@@ -725,6 +871,8 @@ class DummyMonitor(BaseMonitor):
         Field("fail_times", "Fail this many checks", kind="number", default=0),
         Field("repeat", "Alert on every check after the first", kind="toggle", default=False),
         Field("content", "Message text"),
+        Field("slow_ms", "Each check takes this long", kind="number", default=0),
+        Field("slow_from", "...from this check on", kind="number", default=1),
     ]
 
     @classmethod
@@ -751,6 +899,9 @@ class DummyMonitor(BaseMonitor):
 
     def check(self):
         self.calls += 1
+        if self.config["slow_ms"] and self.state.get("n", 0) + 1 >= self.config["slow_from"]:
+            EVENTS.append((self.ctx.task_id, f"slow check {self.state.get('n', 0) + 1}"))
+            time.sleep(self.config["slow_ms"] / 1000)  # like a request through a slow proxy
         fail = self.config["fail"]
         if fail and fail != "setup" and self.calls <= self.config["fail_times"]:
             raise {"monitor": MonitorError("store is password protected"),
@@ -846,6 +997,18 @@ def stopped(eng: Engine, tid: str) -> bool:
     return tid not in eng.runners and eng.get_task(tid)["status"] in ("idle", "error")
 
 
+def saved_n(data_dir: Path, tid: str) -> int:
+    """How many checks the task's saved state has counted (0 if there is none)."""
+    try:
+        return json.loads(state_file(data_dir, tid).read_text("utf-8")).get("n", 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def slow_checks(tid: str) -> list[str]:
+    return [ev for t, ev in EVENTS if t == tid and ev.startswith("slow check")]
+
+
 def test_create_task(eng, data_dir):
     view = add(eng, "  item-1 ", name="  My task ")
     assert view["id"].startswith("t_") and len(view["id"]) == 12
@@ -854,7 +1017,8 @@ def test_create_task(eng, data_dir):
         "type": "dummy_test", "type_name": "Dummy", "name": "My task", "target": "item-1", "delay_ms": 20,
         "running": False, "status": "idle", "proxy_list_id": None, "webhook_url": "", "checks": 0,
         "alerts": 0, "errors": 0}
-    assert view["config"] == {"url": "item-1", "fail": "", "fail_times": 0, "repeat": False, "content": ""}
+    assert view["config"] == {"url": "item-1", "fail": "", "fail_times": 0, "repeat": False, "content": "",
+                              "slow_ms": 0, "slow_from": 1}
     saved = json.loads((data_dir / "tasks.json").read_text("utf-8"))
     assert [t["id"] for t in saved] == [view["id"]]
     assert "Added task “My task”" in task_logs(eng, view["id"])
@@ -951,6 +1115,118 @@ def test_updating_a_running_task_restarts_it(eng):
     assert eng.update_task(tid, {"name": ""})["name"] == "Dummy · item-1"
 
 
+def test_a_stopping_runner_cannot_write_old_state_back_after_a_config_change(eng, data_dir):
+    # Stop, Start, then a new store URL while the old runner is still in a request: the
+    # old runner's final save must not bring the old store's state back.
+    tid = add(eng, start=True, config={"slow_ms": 400, "slow_from": 3})["id"]
+    wait_for(lambda: slow_checks(tid))           # check 3 in flight; 2 already counted
+    eng.stop_task(tid)
+    eng.start_task(tid)                          # the new runner waits for the old one
+    eng.update_task(tid, {"config": {"url": "item-2"}})
+    wait_for(lambda: eng.get_task(tid)["alerts"] == 1)  # fresh baseline: alerts on its 2nd check
+    assert [a["title"] for a in eng.list_alerts()] == ["Item item-2", "Item item-1"]
+    eng.stop_task(tid)
+    wait_for(lambda: stopped(eng, tid))
+    assert saved_n(data_dir, tid) == eng.get_task(tid)["checks"]  # only the new store's checks
+
+
+def test_deleting_a_task_while_its_old_runner_is_in_a_request_leaves_no_state(eng, data_dir):
+    tid = add(eng, start=True, config={"slow_ms": 300, "slow_from": 2})["id"]
+    wait_for(lambda: slow_checks(tid))
+    eng.stop_task(tid)
+    eng.start_task(tid)
+    eng.delete_tasks([tid])
+    wait_for(lambda: (tid, "teardown") in EVENTS)
+    time.sleep(0.1)
+    assert not state_file(data_dir, tid).exists()
+
+
+def test_an_alert_found_while_restarting_still_goes_out(eng, data_dir):
+    # The old runner is in its 2nd check (the one that alerts) when the task restarts.
+    tid = add(eng, start=True, config={"slow_ms": 300, "slow_from": 2})["id"]
+    wait_for(lambda: slow_checks(tid))
+    eng.update_task(tid, {"name": "Renamed"})    # a restart that keeps the state
+    wait_for(lambda: len(eng.list_alerts()) == 1)
+    assert eng.list_alerts()[0]["task_name"] == "Renamed"
+    wait_for(lambda: eng.get_task(tid)["checks"] >= 2)   # the new runner carried on from that state
+    assert len(eng.list_alerts()) == 1 and eng.get_task(tid)["alerts"] == 1
+
+
+def test_the_state_is_saved_right_after_a_check_that_alerted(eng, data_dir):
+    tid = add(eng, start=True)["id"]
+    wait_for(lambda: eng.list_alerts())
+    wait_for(lambda: saved_n(data_dir, tid) >= 2, timeout=1)  # not up to 5 s later
+
+
+def test_shutdown_saves_the_state_of_a_runner_stuck_in_a_request(eng, data_dir):
+    tid = add(eng, start=True, config={"slow_ms": 1500, "slow_from": 4})["id"]
+    wait_for(lambda: slow_checks(tid))           # check 3 counted but not saved yet (throttled)
+    assert saved_n(data_dir, tid) == 2
+    eng.shutdown(timeout=0.2)
+    assert saved_n(data_dir, tid) == 3
+
+
+def test_concurrent_starts_never_leave_a_runner_that_ignores_stop(eng, monkeypatch):
+    real_start = engine_mod.TaskRunner.start
+
+    def slow_start(runner):  # widen the gap between publishing a runner and starting it
+        time.sleep(0.005)
+        real_start(runner)
+
+    monkeypatch.setattr(engine_mod.TaskRunner, "start", slow_start)
+    ids = [add(eng, f"i{n}")["id"] for n in range(5)]
+    for tid in ids:
+        barrier = threading.Barrier(2)
+        calls = [lambda: eng.start_task(tid), lambda: eng._spawn(tid, restart=True)]
+        threads = [threading.Thread(target=lambda c=c: (barrier.wait(), c())) for c in calls]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    eng.bulk("stop", None)
+    names = {f"task-{tid}" for tid in ids}
+    wait_for(lambda: not [t for t in threading.enumerate() if t.name in names])
+
+
+def test_bulk_start_and_stop_save_the_task_list_once(eng, monkeypatch):
+    ids = [add(eng, f"i{n}")["id"] for n in range(5)]
+    saves: list[str] = []
+    real_save = eng.storage.save
+    monkeypatch.setattr(eng.storage, "save", lambda name, data: (saves.append(name), real_save(name, data)))
+    eng.bulk("start", None)
+    assert saves.count("tasks") == 1
+    eng.bulk("stop", ids + ["t_gone"])
+    assert saves.count("tasks") == 2
+    assert not any(t["running"] for t in eng.list_tasks())
+
+
+def test_an_automatic_name_follows_the_new_target_but_a_custom_one_stays(eng):
+    tid = add(eng, "item-1")["id"]
+    assert eng.get_task(tid)["name"] == "Dummy · item-1"
+    # The edit form sends the name back as it was shown.
+    assert eng.update_task(tid, {"name": "Dummy · item-1", "config": {"url": "item-2"}})["name"] == "Dummy · item-2"
+    assert eng.update_task(tid, {"config": {"url": "item-3"}})["name"] == "Dummy · item-3"
+    assert eng.update_task(tid, {"name": "Grails", "config": {"url": "item-3"}})["name"] == "Grails"
+    assert eng.update_task(tid, {"name": "Grails", "config": {"url": "item-4"}})["name"] == "Grails"
+    assert eng.update_task(tid, {"config": {"url": "item-5"}})["name"] == "Grails"
+
+
+def test_reset_state_forgets_what_the_task_has_seen(eng, data_dir):
+    tid = add(eng, start=True)["id"]
+    wait_for(lambda: eng.get_task(tid)["alerts"] == 1 and saved_n(data_dir, tid) >= 2)
+    view = eng.reset_state(tid)
+    assert view["id"] == tid and view["running"]
+    wait_for(lambda: eng.get_task(tid)["alerts"] == 2)  # counted from scratch again: alerted on its 2nd check
+    assert any(m.startswith("Forgot what this task has seen") for m in task_logs(eng, tid))
+    eng.stop_task(tid)
+    wait_for(lambda: stopped(eng, tid))
+    eng.reset_state(tid)
+    assert not state_file(data_dir, tid).exists() and not eng.get_task(tid)["running"]
+    with pytest.raises(ApiError) as err:
+        eng.reset_state("t_missing")
+    assert err.value.status == 404
+
+
 def test_duplicate_is_inserted_after_the_original(eng, data_dir):
     a, b = add(eng, "a", webhook_url="https://discord.com/api/webhooks/1/x"), add(eng, "b")
     q = eng.bus.subscribe()
@@ -1030,6 +1306,98 @@ def test_task_webhook_and_alert_content_override_the_global_ones(eng, fake_disco
     wait_for(lambda: fake_discord.posts)
     path, payload = fake_discord.posts[0]
     assert path == "/api/webhooks/2/own" and payload["content"] == "<@&123>"
+
+
+def drain(q: queue.Queue) -> list[tuple[str, object]]:
+    events = []
+    while True:
+        try:
+            events.append(q.get_nowait())
+        except queue.Empty:
+            return events
+
+
+def test_each_alert_shows_whether_it_reached_discord(eng, fake_discord):
+    q = eng.bus.subscribe()
+    fake_discord.status, fake_discord.body = 404, b'{"message": "Unknown Webhook", "code": 10015}'
+    eng.update_settings({"webhook_url": f"{fake_discord.base}/api/webhooks/1/deleted"})
+    tid = add(eng, start=True)["id"]
+    wait_for(lambda: eng.get_task(tid)["discord_failures"] == 1)
+    [alert] = eng.list_alerts()
+    assert (alert["discord"], alert["discord_error"]) == ("failed", "HTTP 404: Unknown Webhook")
+    view = eng.get_task(tid)
+    assert view["alerts"] == 1 and view["errors"] == 0  # errors still counts failed checks only
+    assert "Could not send “Item item-1” to Discord: HTTP 404: Unknown Webhook" in task_logs(eng, tid, "error")
+    health = eng.get_discord_health()
+    assert health["ok"] is False and health["error"] == "HTTP 404: Unknown Webhook" and health["ts"]
+    events = drain(q)
+    names = [name for name, _ in events]
+    assert names.index("alert") < names.index("alert_updated")
+    assert ("alert_updated", {"id": alert["id"], "discord": "failed",
+                              "discord_error": "HTTP 404: Unknown Webhook"}) in events
+    assert ("discord_health", health) in events
+
+    fake_discord.status, fake_discord.body = 204, b""
+    eng.update_settings({"webhook_url": f"{fake_discord.base}/api/webhooks/2/new"})
+    assert eng.get_discord_health() == {"ok": None, "error": "", "ts": None}  # a new webhook: not tried yet
+    other = add(eng, "item-2", start=True)["id"]
+    wait_for(lambda: eng.get_discord_health()["ok"] is True)
+    assert (eng.list_alerts()[0]["discord"], eng.list_alerts()[0]["discord_error"]) == ("sent", "")
+    assert eng.get_task(other)["discord_failures"] == 0
+
+
+def test_alerts_without_a_webhook_are_marked_off(eng):
+    add(eng, start=True)
+    wait_for(lambda: eng.list_alerts())
+    assert (eng.list_alerts()[0]["discord"], eng.list_alerts()[0]["discord_error"]) == ("off", "")
+
+
+def test_a_passing_webhook_test_marks_discord_healthy(eng, fake_discord):
+    url = f"{fake_discord.base}/api/webhooks/1/abc"
+    eng.test_webhook({"url": url})
+    assert eng.get_discord_health()["ok"] is None  # not the saved webhook
+    eng.update_settings({"webhook_url": url})
+    eng.test_webhook({})
+    assert eng.get_discord_health()["ok"] is True
+
+
+def test_alerts_still_unsent_at_quit_are_sent_on_the_next_start(make_engine, data_dir, fake_discord):
+    eng = make_engine()
+    eng.notifier.RETRY_BASE_S = 60.0
+    fake_discord.status = 503
+    eng.update_settings({"webhook_url": f"{fake_discord.base}/api/webhooks/1/x"})
+    tid = add(eng, start=True)["id"]
+    wait_for(lambda: eng.list_alerts() and eng.list_alerts()[0]["discord"] == "retrying")
+    assert any("retrying for up to an hour" in m for m in task_logs(eng, tid, "warning"))
+    eng.shutdown(discord_timeout=0.3)
+    outbox = json.loads((data_dir / "outbox.json").read_text("utf-8"))
+    alert_id = eng.list_alerts()[0]["id"]
+    assert [d["meta"] for d in outbox] == [{"alert_id": alert_id, "task_id": tid}]
+    assert json.loads((data_dir / "alerts.json").read_text("utf-8"))[0]["discord"] == "retrying"
+    too_old = {**outbox[0], "created": outbox[0]["created"] - 2 * 3_600_000, "meta": {"alert_id": 999}}
+    (data_dir / "outbox.json").write_text(json.dumps(outbox + [too_old]), "utf-8")
+
+    fake_discord.status = 204
+    posts = len(fake_discord.posts)
+    eng2 = make_engine()
+    eng2.start()
+    wait_for(lambda: eng2.list_alerts()[0]["discord"] == "sent")
+    time.sleep(0.1)
+    assert len(fake_discord.posts) == posts + 1 and not (data_dir / "outbox.json").exists()
+    assert "Sending 1 Discord alert(s) left over from last time" in task_logs(eng2)
+    assert eng2.bus.alert({"title": "new"})["id"] > alert_id  # ids never repeat after a restart
+
+
+def test_alerts_left_queued_by_a_crash_are_marked_as_not_sent(make_engine, data_dir):
+    data_dir.mkdir(parents=True)
+    (data_dir / "alerts.json").write_text(json.dumps([
+        {"id": 5, "title": "A", "discord": "queued", "discord_error": ""},
+        {"id": 6, "title": "B", "discord": "sent", "discord_error": ""},
+        {"id": 7, "title": "C"}]), "utf-8")
+    eng = make_engine()
+    eng.start()
+    assert [(a["title"], a["discord"]) for a in eng.list_alerts()] == [("C", "off"), ("B", "sent"), ("A", "failed")]
+    assert "1 Discord alert(s) from last time were never sent (MonitorApp was closed first)" in task_logs(eng)
 
 
 def test_no_webhook_warning_is_logged_once_per_task(eng):
@@ -1218,11 +1586,51 @@ def test_test_webhook(eng, fake_discord):
 
 def test_a_corrupt_data_file_is_kept_aside_not_lost(data_dir, make_engine):
     data_dir.mkdir(parents=True)
+    (data_dir / "tasks.json.corrupt-20250101-000000").write_text("an older copy", "utf-8")
     (data_dir / "tasks.json").write_text('[{"id": "t_1", "type": ', "utf-8")
     (data_dir / "settings.json").write_text('"not an object"', "utf-8")
+    (data_dir / "proxies.json").write_bytes(b"")  # e.g. after a power cut
     eng = make_engine()
     assert eng.list_tasks() == [] and eng.get_settings() == DEFAULT_SETTINGS
-    assert (data_dir / "tasks.json.corrupt").read_text("utf-8") == '[{"id": "t_1", "type": '
+    [backup] = [p for p in data_dir.glob("tasks.json.corrupt-*") if "20250101" not in p.name]
+    assert backup.read_text("utf-8") == '[{"id": "t_1", "type": '
+    assert (data_dir / "tasks.json.corrupt-20250101-000000").read_text("utf-8") == "an older copy"
+    assert len(list(data_dir.glob("proxies.json.corrupt-*"))) == 1
+    eng.start()
+    warnings = task_logs(eng, level="warning")
+    assert any(m.startswith(f"tasks.json could not be read and was moved to {backup.name}") for m in warnings)
+    assert any(m.startswith("proxies.json could not be read") for m in warnings)
+
+
+def test_files_saved_with_a_byte_order_mark_are_read(data_dir, make_engine):
+    data_dir.mkdir(parents=True)
+    hook = "https://discord.com/api/webhooks/1/abc"
+    (data_dir / "settings.json").write_text(json.dumps({"webhook_url": hook, "theme": "light"}), "utf-8-sig")
+    eng = make_engine()
+    assert eng.get_settings()["webhook_url"] == hook and eng.get_settings()["theme"] == "light"
+    assert not list(data_dir.glob("*.corrupt*"))
+
+
+def test_a_data_file_held_by_another_program_is_not_reset(data_dir, monkeypatch):
+    # Antivirus / OneDrive holding tasks.json must not make the app start empty and
+    # then overwrite the user's tasks.
+    data_dir.mkdir(parents=True)
+    saved = '[{"id": "t_1", "type": "dummy_test", "name": "Mine", "config": {"url": "a"}}]'
+    (data_dir / "tasks.json").write_text(saved, "utf-8")
+    def locked_open(path, *args, **kwargs):
+        if str(path).endswith("tasks.json"):
+            raise PermissionError(13, "The process cannot access the file because it is being used")
+        return open(path, *args, **kwargs)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(util_mod, "open", locked_open, raising=False)
+    monkeypatch.setattr(util_mod, "time", SimpleNamespace(sleep=sleeps.append, strftime=time.strftime,
+                                                          time=time.time))
+    with pytest.raises(PermissionError):
+        Engine(Storage(data_dir))
+    monkeypatch.undo()
+    assert len(sleeps) == 5  # retried for a moment first
+    assert (data_dir / "tasks.json").read_text("utf-8") == saved and not list(data_dir.glob("*.corrupt*"))
 
 
 def test_state_files_only_accept_safe_task_ids(tmp_path):
@@ -1309,12 +1717,14 @@ def server(eng):
 MUTATE = {"X-MonitorApp": "1", "Content-Type": "application/json"}
 
 
-def call(port: int, method: str, path: str, body=None, headers: dict | None = None):
-    """One request on its own connection: (status, lower-cased headers, body bytes)."""
+def call(port: int, method: str, path: str, body=None, headers: dict | None = None, app_header: bool = True):
+    """One request on its own connection: (status, lower-cased headers, body bytes).
+    Sends ``X-MonitorApp: 1`` like the UI does, unless ``app_header`` is False."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
-        conn.request(method, path, body=data, headers={"Connection": "close", **(headers or {})})
+        base = {"Connection": "close", **({"X-MonitorApp": "1"} if app_header else {})}
+        conn.request(method, path, body=data, headers={**base, **(headers or {})})
         resp = conn.getresponse()
         return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
     finally:
@@ -1328,14 +1738,18 @@ def test_bootstrap(server):
     assert status == 200 and headers["content-type"] == "application/json; charset=utf-8"
     assert headers["cache-control"] == "no-store"
     data = json.loads(body)
-    assert set(data) == {"app", "version", "meta", "settings", "tasks", "proxy_lists", "alerts", "logs"}
+    assert set(data) == {"app", "version", "meta", "settings", "discord_health", "tasks", "proxy_lists",
+                         "alerts", "logs"}
     assert (data["app"], data["version"]) == (APP_NAME, __version__)
     types = [t["type"] for t in data["meta"]["monitor_types"]]
     assert {"page", "shopify", "rockstar", "dummy_test"} <= set(types)
     orders = [t["order"] for t in data["meta"]["monitor_types"]]
     assert orders == sorted(orders)
     assert data["meta"]["http_backends"] == {"curl_cffi": HAVE_CURL_CFFI, "urllib": True}
+    assert data["meta"]["in_venv"] == (sys.prefix != sys.base_prefix)
+    assert data["meta"]["install_curl_cffi"].endswith(" -m pip install curl_cffi")
     assert data["settings"] == DEFAULT_SETTINGS
+    assert data["discord_health"] == {"ok": None, "error": "", "ts": None}
     assert [t["target"] for t in data["tasks"]] == ["a"]
     assert data["proxy_lists"] == [] and data["alerts"] == []
     assert data["logs"][-1]["msg"] == "Added task “Dummy · a”"
@@ -1362,10 +1776,37 @@ def test_api_round_trip(server):
 def test_mutations_need_the_app_header(server):
     eng, port = server
     status, _, body = call(port, "POST", "/api/tasks", {"type": "dummy_test", "config": {"url": "a"}},
-                           {"Content-Type": "application/json"})
+                           {"Content-Type": "application/json"}, app_header=False)
     assert status == 403 and json.loads(body) == {"error": "Missing X-MonitorApp header"}
-    assert call(port, "DELETE", "/api/alerts")[0] == 403
+    assert call(port, "DELETE", "/api/alerts", app_header=False)[0] == 403
+    assert call(port, "POST", "/api/tasks", {"type": "dummy_test", "config": {"url": "a"}},
+                {"Content-Type": "application/json", "X-MonitorApp": "yes"}, app_header=False)[0] == 403
     assert eng.list_tasks() == []
+
+
+@pytest.mark.parametrize("path", ["/api/settings", "/api/proxies", "/api/tasks", "/api/bootstrap", "/api/alerts",
+                                  "/api/logs", "/api/meta", "/api/nope"])
+def test_reads_need_the_app_header_too(server, path):
+    # A monitored page that redirects to the app's own API must not get the webhook URL
+    # or proxy passwords back (monitors never send this header).
+    eng, port = server
+    eng.update_settings({"webhook_url": "https://discord.com/api/webhooks/1/SECRET"})
+    status, _, body = call(port, "GET", path, app_header=False)
+    assert status == 403 and json.loads(body) == {"error": "Missing X-MonitorApp header"}
+    assert b"SECRET" not in body
+    status, _, body = call(port, "GET", "/api/ping", app_header=False)
+    assert status == 200 and json.loads(body)["app"] == APP_NAME
+
+
+@pytest.mark.parametrize("site, allowed", [(None, True), ("same-origin", True), ("cross-site", False),
+                                           ("same-site", False), ("none", False)])
+def test_the_event_stream_refuses_other_sites(server, site, allowed):
+    _, port = server
+    extra = f"Sec-Fetch-Site: {site}\r\n" if site else ""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\n".encode())
+        status_line = sock.makefile("rb").readline()
+    assert status_line.startswith(b"HTTP/1.1 200" if allowed else b"HTTP/1.1 403")
 
 
 @pytest.mark.parametrize("host", ["evil.test", "evil.test:{port}", "127.0.0.1", "localhost:1", ""])
@@ -1484,6 +1925,70 @@ def test_events_stream_hello_then_logs(server):
         assert json.loads(event[1]) == entry
 
 
+def open_events(port: int):
+    """Connect to the event stream; returns (socket, next_event function)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.sendall(f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+    stream = sock.makefile("rb")
+    while stream.readline().strip():  # status line and headers
+        pass
+
+    def next_event() -> tuple[str, str]:
+        event = data = ""
+        while True:
+            raw = stream.readline()
+            if not raw:
+                raise AssertionError("the server closed the event stream")
+            line = raw.decode().rstrip("\n")
+            if line.startswith("event: "):
+                event = line[7:]
+            elif line.startswith("data: "):
+                data = line[6:]
+            elif line == "" and event:
+                return event, data
+
+    return sock, next_event
+
+
+def test_lone_surrogates_never_break_the_api_or_the_event_stream(server):
+    eng, port = server
+    tid = add(eng, "a")["id"]
+    sock, next_event = open_events(port)
+    with sock:
+        eng._set_runtime(tid, status_text="Watching 3 products on Test Store \ud83d")
+        eng.bus.log("info", "half an emoji: \ud83d", task_id=tid)
+        eng.bus.log("info", "still streaming")
+        events = [next_event() for _ in range(3)]
+        assert [e for e, _ in events][-2:] == ["log", "log"]
+        assert json.loads(events[-2][1])["msg"] == "half an emoji: \ud83d"
+    for path in ("/api/bootstrap", "/api/tasks", "/api/logs"):
+        status, _, body = call(port, "GET", path)
+        assert status == 200 and json.loads(body)
+    status, _, body = call(port, "PUT", f"/api/tasks/{tid}", b'{"name": "x \\ud83d"}', MUTATE)
+    assert status == 200 and json.loads(body)["name"] == "x \ufffd"
+
+
+def test_reset_state_route(server):
+    eng, port = server
+    tid = add(eng, "a")["id"]
+    status, _, body = call(port, "POST", f"/api/tasks/{tid}/reset-state", None, MUTATE)
+    assert status == 200 and json.loads(body)["id"] == tid
+    assert call(port, "POST", "/api/tasks/t_missing/reset-state", None, MUTATE)[0] == 404
+
+
+def test_reset_connections_do_not_print_tracebacks(server, capfd):
+    _, port = server
+    for _ in range(3):  # what a browser does when it cancels a load
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(f"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        sock.recv(65536)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+    time.sleep(0.3)
+    assert call(port, "GET", "/api/ping")[0] == 200
+    assert "Exception occurred during processing" not in capfd.readouterr().err
+
+
 @pytest.mark.parametrize("outer_path", ["/api/settings", "/"])
 def test_a_refused_request_cannot_smuggle_another_one(server, outer_path):
     eng, port = server
@@ -1502,3 +2007,37 @@ def test_a_refused_request_cannot_smuggle_another_one(server, outer_path):
             pass
     assert received.count(b"HTTP/1.1 ") == 1 and received.startswith((b"HTTP/1.1 403", b"HTTP/1.1 405"))
     assert eng.get_settings()["theme"] == "system"
+
+
+# =====================================================================================
+# app
+# =====================================================================================
+def test_a_second_launch_on_the_same_data_folder_opens_the_running_one(tmp_path, dummy, monkeypatch):
+    engines: list[Engine] = []
+    opened: list[str] = []
+    monkeypatch.setattr(app_mod, "Engine", lambda *a: engines.append(Engine(*a)) or engines[-1])
+    monkeypatch.setattr(app_mod, "open_app_window", lambda url, data_dir: opened.append(url))
+    data, port, other_port = tmp_path / "data", closed_port(), closed_port()
+    results: dict[str, int] = {}
+
+    def launch(name: str, *args: str) -> threading.Thread:
+        thread = threading.Thread(target=lambda: results.setdefault(name, app_mod.main(
+            [*args, "--data-dir", str(data)])))
+        thread.start()
+        return thread
+
+    first = launch("first", "--no-window", "--port", str(port))
+    try:
+        wait_for(lambda: (data / "instance.json").exists(), timeout=10)
+        # Started on another port (e.g. the usual one is taken): still finds the running copy.
+        second = launch("second", "--port", str(other_port))
+        second.join(15)
+        if second.is_alive():  # it started a second copy: stop it, then fail
+            call(other_port, "POST", "/api/shutdown", None, MUTATE)
+            second.join(10)
+        assert results.get("second") == 0 and len(engines) == 1
+        assert opened == [f"http://127.0.0.1:{port}/"]
+    finally:
+        call(port, "POST", "/api/shutdown", None, MUTATE)
+        first.join(10)
+    assert results["first"] == 0 and not (data / "instance.json").exists()

@@ -5,6 +5,9 @@ Window, in order of preference:
   2. Microsoft Edge / Google Chrome in "app mode" (a clean window without tabs
      or address bar; Edge ships with Windows so this works out of the box)
   3. the default web browser
+
+One copy runs per data folder: a second launch finds the running one (its port is in
+``data/instance.json``) and just opens its window.
 """
 
 from __future__ import annotations
@@ -29,10 +32,13 @@ from .engine import Engine
 from .events import EventBus
 from .server import App, make_server
 from .storage import Storage
+from .util import write_json
 
 log = logging.getLogger("monitorapp")
+_console_handler = None  # the Windows console handler must outlive every call into it
 
 DEFAULT_PORT = 8686
+INSTANCE_FILE = "instance.json"  # {"port", "pid"} of the copy running on this data folder
 
 
 def default_data_dir() -> Path:
@@ -44,36 +50,109 @@ def default_data_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "data"
 
 
-def setup_logging(data_dir: Path, verbose: bool) -> None:
+def setup_logging(data_dir: Path, verbose: bool) -> list[logging.Handler]:
     logs = data_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     root = logging.getLogger()
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
     fh = logging.handlers.RotatingFileHandler(logs / "monitorapp.log", maxBytes=2_000_000, backupCount=3,
-                                              encoding="utf-8")
-    fh.setFormatter(fmt)
-    root.addHandler(fh)
+                                              encoding="utf-8", errors="backslashreplace")
+    handlers: list[logging.Handler] = [fh]
     if verbose:
-        sh = logging.StreamHandler()
-        sh.setFormatter(fmt)
-        root.addHandler(sh)
+        handlers.append(logging.StreamHandler())
+    for h in handlers:
+        h.setFormatter(fmt)
+        root.addHandler(h)
+    return handlers
 
 
 def _console(msg: str) -> None:
-    """print() that never crashes on a Windows console that can't show a character."""
+    """print() that never crashes on a Windows console that can't show a character
+    (or that is being closed)."""
     try:
         print(msg, flush=True)
     except UnicodeEncodeError:
         print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def _existing_instance(port: int) -> bool:
+    # No proxies: a system proxy (or HTTP_PROXY) would send even 127.0.0.1 elsewhere.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=1.5) as r:
+        with opener.open(f"http://127.0.0.1:{port}/api/ping", timeout=1.5) as r:
             return json.loads(r.read().decode()).get("app") == APP_NAME
     except Exception:
         return False
+
+
+def _lock_data_dir(data_dir: Path):
+    """Take a lock on the data folder for the life of the process, so two copies never
+    run the same tasks (every alert twice) or overwrite each other's files. Returns
+    the open lock file (keep it), or None if another copy holds it. The OS releases
+    the lock when the process ends, even after a crash."""
+    fh = open(data_dir / "instance.lock", "a+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def _recorded_port(data_dir: Path) -> int | None:
+    try:
+        port = json.loads((data_dir / INSTANCE_FILE).read_text("utf-8-sig")).get("port")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return port if isinstance(port, int) else None
+
+
+def _open_running_copy(data_dir: Path, args: argparse.Namespace) -> int:
+    """Another copy holds this data folder: open its window instead of starting a
+    second one. It may still be starting up, so give it a few seconds."""
+    deadline = time.monotonic() + 10
+    while True:
+        port = _recorded_port(data_dir) or args.port
+        if _existing_instance(port):
+            url = f"http://127.0.0.1:{port}/"
+            _console(f"{APP_NAME} is already running at {url}: opening it.")
+            if not args.no_window:
+                open_app_window(url, data_dir)
+            return 0
+        if time.monotonic() > deadline:
+            _console(f"{APP_NAME} is already running with this data folder ({data_dir}), but it doesn't answer.\n"
+                     "Close the other MonitorApp window or console, then start it again.")
+            return 1
+        time.sleep(0.5)
+
+
+def _on_console_close(callback) -> object | None:
+    """Windows: closing the console window, logging off or shutting down ends the
+    process without any signal Python waits for, so nothing would be saved. Run
+    ``callback`` instead; Windows kills the process ~5 s later or when it returns.
+    Returns the handler (keep a reference), or None elsewhere."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    def handler(event: int) -> bool:
+        if event in (2, 5, 6):  # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+            callback()
+            return True
+        return False  # Ctrl+C / Ctrl+Break: Python's own handling (SIGINT / SIGBREAK)
+
+    fn = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(handler)
+    return fn if ctypes.windll.kernel32.SetConsoleCtrlHandler(fn, True) else None
 
 
 def _find_chromium() -> str | None:
@@ -135,23 +214,37 @@ def main(argv: list[str] | None = None) -> int:
 
     data_dir = (args.data_dir or default_data_dir()).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
-    setup_logging(data_dir, args.verbose)
+    lock = _lock_data_dir(data_dir)
+    if lock is None:
+        return _open_running_copy(data_dir, args)
+    handlers = setup_logging(data_dir, args.verbose)  # only now: one process per log file
+    try:
+        return _run(args, data_dir)
+    finally:
+        for h in handlers:
+            logging.getLogger().removeHandler(h)
+            h.close()
+        lock.close()
 
-    if _existing_instance(args.port):
-        url = f"http://127.0.0.1:{args.port}/"
-        _console(f"{APP_NAME} is already running at {url}: opening it.")
-        if not args.no_window:
-            open_app_window(url, data_dir)
-        return 0
 
+def _run(args: argparse.Namespace, data_dir: Path) -> int:
     storage = Storage(data_dir)
     bus = EventBus()
-    engine = Engine(storage, bus)
+    try:
+        engine = Engine(storage, bus)
+    except OSError as exc:  # a data file stayed locked by another program
+        name = Path(exc.filename).name if exc.filename else "a data file"
+        _console(f"\n  Could not read {name}: {exc.strerror or exc}\n"
+                 "  Close programs that may be using the MonitorApp data folder (OneDrive, antivirus,\n"
+                 f"  backup tools), then start MonitorApp again. Data folder: {data_dir}\n")
+        return 1
     stop_event = threading.Event()
     app = App(engine, on_shutdown=stop_event.set)
     server = make_server(app, port=args.port)
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/"
+    instance_file = data_dir / INSTANCE_FILE
+    write_json(instance_file, {"port": port, "pid": os.getpid()})
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5}, name="http", daemon=True).start()
     engine.start()
 
@@ -165,10 +258,30 @@ def main(argv: list[str] | None = None) -> int:
     try:
         signal.signal(signal.SIGINT, _graceful)
         signal.signal(signal.SIGTERM, _graceful)
+        if hasattr(signal, "SIGBREAK"):  # Ctrl+Break on Windows
+            signal.signal(signal.SIGBREAK, _graceful)
     except (ValueError, AttributeError):
         pass
 
+    console_closing = threading.Event()
+    saved = threading.Event()
     used_webview = False
+
+    def _console_closed() -> None:  # runs on a Windows thread; must return within ~5 s
+        console_closing.set()
+        stop_event.set()
+        if used_webview:  # the main thread is inside webview.start(): close its window
+            try:
+                import webview  # type: ignore
+                for window in list(webview.windows):
+                    window.destroy()
+            except Exception:
+                pass
+        saved.wait(4.5)
+
+    global _console_handler
+    _console_handler = _on_console_close(_console_closed)
+
     if not args.no_window and not args.browser:
         try:
             import webview  # type: ignore
@@ -192,7 +305,17 @@ def main(argv: list[str] | None = None) -> int:
         pass
     _console("  Stopping monitors...")
     server.closing = True
-    engine.shutdown()
+    if engine.notifier.pending():
+        _console(f"  Sending {engine.notifier.pending()} queued Discord alert(s)...")
+    if console_closing.is_set():  # Windows gives us about 5 s in all
+        engine.shutdown(timeout=1.5, discord_timeout=1.5)
+    else:
+        engine.shutdown()
+    try:
+        instance_file.unlink()
+    except OSError:
+        pass
+    saved.set()
     server.shutdown()
     server.server_close()
     _console("  Bye!")

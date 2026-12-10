@@ -3,20 +3,21 @@
 
 import { api } from '../api.js';
 import { store } from '../store.js';
-import { confirmDialog, copyText, h, segmented, switchControl, toast, withBusy, uid } from '../ui.js';
+import { confirmDialog, copyText, h, relTime, segmented, setRelTime, switchControl, toast, withBusy, uid } from '../ui.js';
 import { inputWithAffix } from '../forms.js';
 import { msToSeconds, plural, safeImageUrl } from '../format.js';
 import { icon, logoMark } from '../icons.js';
 import { applyTheme, onThemeChange } from '../theme.js';
 import { notificationPermission, notificationsSupported, playChime, requestNotificationPermission } from '../notify.js';
 
-const INSTALL_CURL = 'py -m pip install curl_cffi';
 const HTTP_CLIENTS = [
   { value: 'auto', label: 'Automatic (recommended)' },
   { value: 'curl_cffi', label: 'curl_cffi: looks like a real browser' },
   { value: 'urllib', label: 'urllib: built into Python' },
 ];
 const FINGERPRINT_LABELS = { chrome: 'Chrome', edge: 'Edge', safari: 'Safari', firefox: 'Firefox' };
+// Same pattern as is_discord_webhook() on the server.
+const DISCORD_WEBHOOK = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api(?:\/v\d+)?\/webhooks\/\d+\/[\w-]+\/?(?:\?.*)?$/;
 
 export function createSettingsView({ onQuit }) {
   const syncers = []; // re-read values from store.settings after any change
@@ -98,11 +99,10 @@ export function createSettingsView({ onQuit }) {
   const testBtn = h('button', { type: 'button', class: 'btn' }, icon('send', { size: 14 }), 'Send test');
   testBtn.addEventListener('click', () => withBusy(testBtn, async () => {
     const url = webhookInput.value.trim();
-    const show = (ok, message, warn = '') => {
+    const show = (ok, message) => { // a URL that isn't Discord's is pointed out by the note above
       testResult.hidden = false;
-      testResult.className = `inline-result ${ok ? (warn ? 'is-warn' : 'is-ok') : 'is-bad'}`;
-      testResult.replaceChildren(icon(ok ? (warn ? 'alert-triangle' : 'check-circle') : 'alert-circle', { size: 15 }),
-        h('span', null, message, warn ? ` ${warn}` : ''));
+      testResult.className = `inline-result ${ok ? 'is-ok' : 'is-bad'}`;
+      testResult.replaceChildren(icon(ok ? 'check-circle' : 'alert-circle', { size: 15 }), h('span', null, message));
     };
     if (!url) {
       show(false, 'Paste your webhook URL first.');
@@ -111,11 +111,36 @@ export function createSettingsView({ onQuit }) {
     }
     try {
       const res = await api.post('/api/webhook/test', { url });
-      show(res.ok, res.ok ? 'Test message sent. Check your Discord channel.' : res.message, res.warning);
+      show(res.ok, res.ok ? 'Test message sent. Check your Discord channel.' : res.message);
     } catch (err) {
       show(false, err.message);
     }
   }));
+  // Under the field: alerts that stopped reaching Discord, or a URL that isn't a Discord webhook.
+  const webhookNote = h('div', { class: 'inline-result', 'aria-live': 'polite', hidden: true });
+  const failedAt = relTime(null);
+  const updateWebhookNote = () => {
+    const saved = store.settings.webhook_url || '';
+    const url = (document.activeElement === webhookInput ? webhookInput.value : saved).trim();
+    const health = store.discordHealth;
+    const failing = Boolean(url) && url === saved && health?.ok === false;
+    const notDiscord = Boolean(url) && !DISCORD_WEBHOOK.test(url);
+    const key = JSON.stringify([failing && health.error, notDiscord]);
+    webhookNote.hidden = !failing && !notDiscord;
+    if (failing) setRelTime(failedAt, health.ts, 'recently');
+    if (webhookNote.dataset.key === key) return;
+    webhookNote.dataset.key = key;
+    const notDiscordText = 'This doesn’t look like a Discord webhook URL: copy it again from Discord (it starts with https://discord.com/api/webhooks/).';
+    webhookNote.className = `inline-result ${failing ? 'is-bad' : 'is-warn'}`;
+    webhookNote.replaceChildren(icon(failing ? 'alert-circle' : 'alert-triangle', { size: 15 }), failing
+      ? h('span', null, `Discord isn’t receiving alerts${health.error ? `: ${health.error}` : ''} (last failure `, failedAt, '). ',
+        notDiscord ? notDiscordText : 'Check the URL and send a test.')
+      : h('span', null, notDiscordText));
+  };
+  webhookInput.addEventListener('input', updateWebhookNote);
+  webhookInput.addEventListener('blur', updateWebhookNote);
+  syncers.push(updateWebhookNote);
+
   const avatarInput = boundInput('webhook_avatar_url', { placeholder: 'https://…/avatar.png', attrs: { inputmode: 'url' } });
   const avatarPreview = h('span', { class: 'avatar-preview' });
   const updateAvatar = () => {
@@ -134,7 +159,8 @@ export function createSettingsView({ onQuit }) {
 
   const discord = section('discord', 'Discord', 'Where your alerts go.',
     row('Webhook URL', h('span', null, 'Discord: channel ', h('strong', null, 'Edit Channel → Integrations → Webhooks'), ', create one and copy its URL.'),
-      h('div', { class: 'stack-sm' }, h('div', { class: 'input-row' }, webhookInput, testBtn), testResult), { stacked: true, labelFor: webhookInput.id }),
+      h('div', { class: 'stack-sm' }, h('div', { class: 'input-row' }, webhookInput, testBtn), webhookNote, testResult),
+      { stacked: true, labelFor: webhookInput.id }),
     row('Bot name', 'The name alerts are posted under.', boundInput('webhook_username', { placeholder: 'MonitorApp' })),
     row('Bot avatar', 'Link to a square image. Leave empty for the webhook’s own picture.',
       h('div', { class: 'input-row' }, avatarPreview, avatarInput)),
@@ -146,10 +172,16 @@ export function createSettingsView({ onQuit }) {
   const engineBadge = hasCurl
     ? h('span', { class: 'status-badge is-ok' }, icon('check', { size: 12, strokeWidth: 2.5 }), 'curl_cffi installed')
     : h('span', { class: 'status-badge is-warn' }, icon('alert-triangle', { size: 12 }), 'curl_cffi not installed');
+  // The server knows which Python runs the app: run.bat / run.sh use their own .venv,
+  // which a plain "py -m pip install" would miss.
+  const installCmd = store.meta.install_curl_cffi || 'py -m pip install curl_cffi';
+  const ownVenv = Boolean(store.meta.in_venv) && /^\.venv[\\/]/.test(installCmd);
   const installBox = hasCurl ? null : h('div', { class: 'install-box' },
-    h('p', null, 'Stores like Shopify block plain Python much more often. Install curl_cffi, then restart MonitorApp:'),
-    h('div', { class: 'command' }, h('code', null, INSTALL_CURL),
-      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => copyText(INSTALL_CURL, 'Command copied') }, icon('copy', { size: 13 }), 'Copy')));
+    h('p', null, 'Stores like Shopify block plain Python much more often. ', ownVenv
+      ? 'Close MonitorApp and start it again with run.bat (run.sh on macOS/Linux): it retries the install. If it still fails, open a terminal in the MonitorApp folder, run this, then restart MonitorApp:'
+      : 'Install curl_cffi by running this in a terminal in the MonitorApp folder, then restart MonitorApp:'),
+    h('div', { class: 'command' }, h('code', null, installCmd),
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => copyText(installCmd, 'Command copied') }, icon('copy', { size: 13 }), 'Copy')));
   const fingerprint = boundSelect('impersonate', (store.meta.impersonate_choices || ['chrome'])
     .map((v) => ({ value: v, label: FINGERPRINT_LABELS[v] || v })));
   const fingerprintNote = h('div', { class: 'field-help' });
@@ -266,6 +298,7 @@ export function createSettingsView({ onQuit }) {
 
   store.on('settings', () => sync());
   store.on('reset', () => sync());
+  store.on('discord-health', updateWebhookNote);
   sync(true);
   return { el };
 }

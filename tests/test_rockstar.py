@@ -322,16 +322,45 @@ def test_new_page_toggle_and_keywords(store):
     assert [a.title for a in cap.alerts] == ["Gator Hoodie"]
 
 
+SITEMAP_WAIT = ("The sitemap didn't load, so alerts stay off until it does (or for at most 2 more checks): "
+                "old products could otherwise look new")
+
+
 def test_sitemap_failing_at_the_baseline_does_not_cause_false_alerts_later(store):
     store.fail["/sitemap.xml"] = [500, 500, 500]
     monitor, cap = start()
     monitor.check()
     assert cap.alerts == [] and logs(cap, "warning") == [
-        "Couldn't load the sitemap: HTTP 500 (tried 3 times). Trying again later."]
-    reload_sitemap_next_check(monitor)
-    for _ in range(3):   # the first good sitemap, then both old pages in rotation
+        "Couldn't load the sitemap: HTTP 500 (tried 3 times). Trying again later.", SITEMAP_WAIT]
+    assert not monitor.state.get("baseline_done")
+    for _ in range(3):   # the sitemap is retried straight away, then both old pages in rotation
         monitor.check()
+    assert monitor.state["baseline_done"] and "baseline_tries" not in monitor.state
     assert {MUG, TEE} <= set(monitor.state["items"]) and cap.alerts == []
+
+
+def test_sitemap_and_a_collection_failing_at_the_baseline_cause_no_false_new_products(store):
+    store.fail["/sitemap.xml"] = [500] * 3
+    store.fail["/_next/data/build-1/en/grand-theft-auto-vi-collection.json"] = [500] * 3
+    monitor, cap = start()
+    monitor.check()
+    assert DISC not in monitor.state["items"]
+    monitor.check()   # both load: the discs are old news, recorded as part of the baseline
+    monitor.check()
+    assert DISC in monitor.state["items"] and monitor.state["baseline_done"]
+    assert cap.alerts == []
+
+
+def test_a_sitemap_that_never_loads_holds_the_baseline_for_a_few_checks_only(store):
+    store.fail["/sitemap.xml"] = [404] * 10
+    monitor, cap = start()
+    monitor.check()
+    monitor.check()
+    assert not monitor.state.get("baseline_done")
+    monitor.check()
+    assert monitor.state["baseline_done"]
+    assert store.requests.count("/sitemap.xml") == 3   # retried on every check until then
+    assert logs(cap, "warning").count(SITEMAP_WAIT) == 1
 
 
 def test_new_page_found_in_a_check_cut_short_is_announced_next_check(store):
@@ -352,11 +381,11 @@ def test_new_variant(store):
     monitor.check()
     assert cap.kinds() == ["new_variant"]
     alert = cap.alerts[0]
-    assert alert.title == "Vice Beach Hoodie - L"
+    assert alert.title == "Vice Beach Hoodie"
     assert alert.url == f"{store.base}/merchandise/buy-vice-beach-hoodie"
-    assert alert.description == "USD 89.99 - 3 left (LOW)"
-    assert field(alert, "Size") == "L" and field(alert, "Stock") == "3 left (LOW)"
-    assert alert.key == "H-L:new_variant" and alert.image.startswith("https://")
+    assert alert.description == "L: USD 89.99 - 3 left (LOW)"
+    assert field(alert, "Stock") == "3/3 in stock"
+    assert alert.key == f"{HOODIE}:new_variant" and alert.image.startswith("https://")
 
 
 def test_restock_and_sold_out(store):
@@ -366,10 +395,10 @@ def test_restock_and_sold_out(store):
     monitor.check()
     assert cap.kinds() == ["restock"]
     alert = cap.alerts[0]
-    assert (alert.title, alert.price) == ("Vice Beach Hoodie - S", "USD 89.99")
-    assert alert.description == "USD 89.99 - in stock\nwas: out of stock"
+    assert (alert.title, alert.price) == ("Vice Beach Hoodie", "USD 89.99")
+    assert alert.description == "S: USD 89.99 - in stock, was: out of stock"
     assert alert.image == "https://images.ctfassets.net/h1rqp7q66d54/abc/box.jpg"
-    assert alert.key == "H-S:restock"
+    assert alert.key == f"{HOODIE}:restock" and field(alert, "Stock") == "2/2 in stock"
 
     store.sku("H-S")["stockAvailable"] = 0
     monitor.check()
@@ -379,7 +408,26 @@ def test_restock_and_sold_out(store):
     store.sku("H-M")["purchasable"] = False
     monitor.check()
     assert cap.kinds() == ["sold_out"]
-    assert cap.alerts[0].description == "now: not available" and cap.alerts[0].image == ""
+    assert cap.alerts[0].description == "M: not available" and cap.alerts[0].image == ""
+
+
+def test_a_restock_in_several_sizes_is_one_alert(store):
+    for size in ("S", "M", "L", "XL", "2X", "3X"):
+        store.add_sku(f"J-{size}", "itemJersey", f"Manatees Football Jersey - {size}", size=size.lower(),
+                      price=65, stock=0)
+    store.add_to_collection("new-arrivals", merch_card("itemJersey", "buy-manatees-football-jersey"), "itemJersey")
+    monitor, cap = baselined()
+    for size in ("S", "M", "L", "XL", "2X", "3X"):
+        store.sku(f"J-{size}")["stockAvailable"] = 4 if size == "XL" else UNLIMITED
+    monitor.check()
+    [alert] = cap.alerts
+    assert (alert.kind, alert.title, alert.key) == ("restock", "Manatees Football Jersey", "itemJersey:restock")
+    assert alert.url == f"{store.base}/merchandise/buy-manatees-football-jersey"
+    assert alert.description.splitlines() == [
+        "S: USD 65.00 - in stock, was: out of stock", "M: USD 65.00 - in stock, was: out of stock",
+        "L: USD 65.00 - in stock, was: out of stock", "XL: USD 65.00 - 4 left (LOW), was: out of stock",
+        "2X: USD 65.00 - in stock, was: out of stock", "3X: USD 65.00 - in stock, was: out of stock"]
+    assert field(alert, "Stock") == "6/6 in stock"
 
 
 def test_physical_disc_nested_in_the_game_page_links_to_it(store):
@@ -396,11 +444,60 @@ def test_physical_disc_nested_in_the_game_page_links_to_it(store):
 def test_price_change(store):
     monitor, cap = baselined()
     store.sku("C-1").update(salePrice=24.99, originalPrice=29.99)
+    for sku in ("H-S", "H-M"):
+        store.sku(sku)["salePrice"] = 79.99
     monitor.check()
-    assert cap.kinds() == ["price"]
-    alert = cap.alerts[0]
-    assert alert.description == "USD 29.99 -> 24.99 (orig 29.99)"
-    assert alert.price == "USD 24.99" and alert.image == "" and alert.key == "C-1:price"
+    assert cap.kinds() == ["price", "price"]
+    hoodie, cap_alert = cap.alerts
+    assert (hoodie.title, hoodie.key) == ("Vice Beach Hoodie", f"{HOODIE}:price")
+    assert hoodie.description == "S: USD 89.99 -> 79.99 (orig 89.99)\nM: USD 89.99 -> 79.99 (orig 89.99)"
+    assert cap_alert.description == "USD 29.99 -> 24.99 (orig 29.99)"
+    assert cap_alert.price == "USD 24.99" and cap_alert.image == "" and cap_alert.key == f"{CAP}:price"
+
+
+def test_no_price_alert_for_sizes_sold_out_before_and_after(store):
+    store.sku("H-S")["stockAvailable"] = 0
+    monitor, cap = baselined()
+    store.sku("H-S")["salePrice"] = 59.99   # sold out: nobody can buy it at either price
+    monitor.check()
+    assert cap.alerts == []
+    store.sku("H-M")["salePrice"] = 59.99
+    monitor.check()
+    assert [a.description for a in cap.alerts] == ["M: USD 89.99 -> 59.99 (orig 89.99)"]
+
+
+def test_a_store_wide_sale_is_one_alert_and_restocks_still_get_through(store, monkeypatch):
+    monkeypatch.setattr(rockstar, "MAX_ALERTS_PER_CHECK", 3)
+    for n in range(25):
+        poster = f"itemPoster{n}"
+        store.add_sku(f"P-{n}", poster, f"Poster {n:02d}", price=20)
+        store.add_to_collection("new-arrivals", merch_card(poster, f"buy-poster-{n}"), poster)
+    store.sku("D-XBX")["stockAvailable"] = 0
+    monitor, cap = baselined()
+    for n in range(25):
+        store.sku(f"P-{n}")["salePrice"] = 15
+    store.sku("H-S")["salePrice"] = 69.99
+    store.sku("D-XBX")["stockAvailable"] = 9   # found after the sale, on the last collection
+    monitor.check()
+    assert [(a.kind, a.title) for a in cap.alerts] == [("restock", "Grand Theft Auto VI"),
+                                                         ("price", "Price changes on 26 products")]
+    summary = cap.alerts[1]
+    assert summary.key == "price-summary" and summary.url == f"{store.base}/"
+    lines = summary.description.splitlines()
+    assert lines[0] == (f"[Vice Beach Hoodie]({store.base}/merchandise/buy-vice-beach-hoodie): "
+                        "USD 89.99 -> 69.99 (orig 89.99)")
+    assert len(lines) == 21 and lines[-1] == "… +6 more"
+    assert logs(cap, "warning") == []
+
+
+def test_changes_found_before_a_check_fails_are_still_sent(store):
+    store.sku("H-S")["stockAvailable"] = 0
+    monitor, cap = baselined()
+    store.sku("H-S")["stockAvailable"] = 5
+    store.fail["/_next/data/build-1/en/grand-theft-auto-vi-collection.json"] = [429]
+    with pytest.raises(RateLimited):
+        monitor.check()
+    assert cap.kinds() == ["restock"]
 
 
 def test_low_stock_fires_once_per_dip(store):
@@ -412,7 +509,7 @@ def test_low_stock_fires_once_per_dip(store):
         monitor.check()
         return [a.description for a in cap.alerts]
 
-    assert stock(10) == ["10 left (LOW)\nwas: 15 left"]
+    assert stock(10) == ["10 left (LOW), was: 15 left"]
     assert cap.alerts[0].kind == "low_stock" and cap.alerts[0].image.startswith("https://")
     assert stock(11) == []              # the bounce from lesson 6 ...
     assert "Stock went up for Leonida Cap: 10 left (LOW) → 11 left" in logs(cap, "info")
@@ -420,12 +517,12 @@ def test_low_stock_fires_once_per_dip(store):
     assert stock(9) == []
     assert stock(18) == [] and stock(10) == []   # not recovered enough to re-arm
     assert stock(25) == []
-    assert stock(7) == ["7 left (LOW)\nwas: 25 left"]
+    assert stock(7) == ["7 left (LOW), was: 25 left"]
     assert stock(UNLIMITED) == []
-    assert stock(8) == ["8 left (LOW)\nwas: in stock"]
+    assert stock(8) == ["8 left (LOW), was: in stock"]
     assert stock(0) == []               # sold out (alert off by default) re-arms it
-    assert stock(30) == ["USD 29.99 - 30 left\nwas: out of stock"]   # the restock
-    assert stock(5) == ["5 left (LOW)\nwas: 30 left"]
+    assert stock(30) == ["USD 29.99 - 30 left, was: out of stock"]   # the restock
+    assert stock(5) == ["5 left (LOW), was: 30 left"]
 
 
 def test_low_stock_threshold_and_toggle(store):
@@ -473,7 +570,8 @@ def test_keywords_filter_alerts(store):
         store.sku(sku)["stockAvailable"] = 5
     store.add_sku("H-XL", HOODIE, "Vice Beach Hoodie - XL", size="xl")
     monitor.check()
-    assert [(a.kind, a.title) for a in cap.alerts] == [("restock", "Vice Beach Hoodie - S")]
+    assert [(a.kind, a.title, a.description) for a in cap.alerts] == [
+        ("restock", "Vice Beach Hoodie", "S: USD 89.99 - 5 left (LOW), was: out of stock")]
 
 
 # --- HTTP behaviour ---------------------------------------------------------------------------
@@ -551,7 +649,7 @@ def test_rotation_keeps_revisiting_pages_no_collection_shows(store):
 def test_alerts_per_check_are_capped(store, monkeypatch):
     monkeypatch.setattr(rockstar, "MAX_ALERTS_PER_CHECK", 2)
     monitor, cap = baselined()
-    for sku in ("H-S", "H-M", "C-1"):
+    for sku in ("H-S", "C-1", "D-XBX"):
         store.sku(sku)["salePrice"] = 9.99
     monitor.check()
     assert len(cap.alerts) == 2

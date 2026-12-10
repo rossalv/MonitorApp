@@ -14,12 +14,15 @@ import re
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ..filters import KeywordFilter
-from ..http import NetworkError
+from ..http import HttpError, NetworkError
 from ..util import host_of, now_ms
 from .base import Alert, BaseMonitor, Field, MonitorContext, MonitorError, register
 
 PAGE_SIZE = 250            # Shopify's hard cap per page
 MAX_PAGES = 100            # 25,000 products is far beyond any real store
+PAGE_RETRIES = 2           # a page after the first that fails (429, timeout, 5xx) is tried again in place
+PAGE_RETRY_MIN_WAIT_S = 5.0
+STORE_OPEN_LISTED = 10     # products named in the "store is open" alert
 MAX_VARIANT_LINES = 30     # sizes listed in one alert before "… +N more"
 FIELD_LIMIT = 1024         # Discord's limit for one embed field value
 FORGET_MISSING_AFTER_MS = 30 * 24 * 3600 * 1000
@@ -38,6 +41,11 @@ _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOST_RE = re.compile(rf"^(?:(?:{_LABEL}\.)+(?:[a-z]{{2,63}}|xn--[a-z0-9-]{{1,59}})"
                       r"|localhost|\d{1,3}(?:\.\d{1,3}){3})$")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+
+
+class _StoreLocked(Exception):
+    """The store answered with its password page: it isn't open yet (or closed for a drop)."""
 
 
 def normalize_store_url(raw: str) -> str:
@@ -107,7 +115,8 @@ class ShopifyMonitor(BaseMonitor):
                    "Put several stores on separate lines to add one task for each."),
         Field("keywords", "Keywords", kind="keywords", placeholder="+dunk, -kids, jordan|yeezy",
               help="Leave empty to watch every product. Separate terms with commas: +word (or just word) "
-                   "must appear, -word must not, a|b means either. Matches the title, brand, type and tags."),
+                   "must appear, -word must not, a|b means either, a+b means both. Matches the title, brand, "
+                   "type and tags, also inside longer words (boost finds Ultraboost)."),
         Field("alert_new", "New products", kind="toggle", default=True),
         Field("alert_variant", "New sizes/variants", kind="toggle", default=True),
         Field("alert_restock", "Restocks", kind="toggle", default=True),
@@ -164,10 +173,11 @@ class ShopifyMonitor(BaseMonitor):
         self.keywords = KeywordFilter.parse(self.opts["keywords"])
         # The ping is for keyword hits; with no + keywords there is nothing to hit.
         self.ping = (self.opts["ping"] or "").strip() if self.keywords.positive else ""
-        self._name_looked_up = False
+        self._meta_looked_up = False
         self._quick_checks_left = 0   # page-1-only checks before the next full scan
         self._empty_feed_warned = False
         self._page_cap_warned = False
+        self._locked_logged = False
 
     @property
     def store_name(self) -> str:
@@ -179,11 +189,18 @@ class ShopifyMonitor(BaseMonitor):
                      "has none. Add keywords, or set a ping for every alert in Settings.", "warning")
 
     def check(self) -> None:
-        if "name" not in self.state and not self._name_looked_up:
-            self._look_up_store_name()
+        if ("name" not in self.state or "currency" not in self.state) and not self._meta_looked_up:
+            self._read_store_meta()
 
         full_scan = not self.state.get("seeded") or self._quick_checks_left <= 0
-        products, complete = self._fetch_products(full_scan)
+        try:
+            products, complete = self._fetch_products(full_scan)
+        except _StoreLocked:
+            self._wait_for_opening()
+            return  # not a failure: the store simply isn't open, so keep checking at the normal pace
+        except (HttpError, NetworkError, MonitorError) as exc:
+            self._report_partial(getattr(exc, "partial", None))
+            raise
         if full_scan:
             self._quick_checks_left = self.opts["full_scan_every"] - 1
         else:
@@ -197,6 +214,11 @@ class ShopifyMonitor(BaseMonitor):
             self._empty_feed_warned = False
             self.log(f"{self.store_name} is listing products again")
 
+        if self.state.pop("password_up", False):
+            self._announce_opening(products)
+            if not self.state.get("seeded") and self.keywords.positive:
+                # Added while the store was locked: what matches the + keywords at opening is the drop.
+                self.state["seeded"] = True
         if not self.state.get("seeded"):
             self._seed(products)
             return
@@ -206,18 +228,26 @@ class ShopifyMonitor(BaseMonitor):
         self.ctx.save_state()
         self._show_status()
 
-    # --- store name ------------------------------------------------------------------
-    def _look_up_store_name(self) -> None:
-        """Read the shop's display name from /meta.json, once per run. It is saved in the
-        task's state so restarts don't ask again; if it fails, the domain is shown and the
-        next start tries again."""
-        self._name_looked_up = True
+    # --- store name and currency ----------------------------------------------------------
+    def _read_store_meta(self) -> None:
+        """Read the shop's display name and currency from /meta.json, once per run. They
+        are saved in the task's state so restarts don't ask again; if it fails, the domain
+        is shown (prices in $) and the next start tries again."""
+        self._meta_looked_up = True
         try:
             resp = self.http.get(f"{self.base}/meta.json")
-            name = resp.json().get("name") if resp.status == 200 else None
-        except (NetworkError, ValueError, AttributeError):
-            name = None
-        name = html.unescape(str(name or "")).strip()
+            data = resp.json() if resp.status == 200 else None
+        except (NetworkError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        currency = str(data.get("currency") or "").strip().upper()
+        if _CURRENCY_RE.match(currency):
+            self.state["currency"] = currency
+            self.ctx.save_state()
+        if "name" in self.state:
+            return
+        name = html.unescape(str(data.get("name") or "")).strip()
         if name:
             self.state["name"] = name
             self.ctx.save_state()
@@ -236,7 +266,11 @@ class ShopifyMonitor(BaseMonitor):
         for page in range(1, last_page + 1):
             if page > 1:
                 self.ctx.sleep(self.opts["page_delay_ms"] / 1000)
-            batch = self._fetch_page(page)
+            try:
+                batch = self._fetch_page(page) if page == 1 else self._fetch_later_page(page)
+            except (HttpError, NetworkError, MonitorError) as exc:
+                exc.partial = products  # what loaded before it failed: page 1 has the newest products
+                raise
             for product in batch:
                 if isinstance(product, dict) and product.get("id") is not None:
                     products[str(product["id"])] = product
@@ -248,6 +282,27 @@ class ShopifyMonitor(BaseMonitor):
                      "products beyond that are not watched", "warning")
         return products, False
 
+    def _fetch_later_page(self, page: int) -> list:
+        """A page after the first. One that is throttled or fails on the way is tried again
+        in place: starting the whole scan over from page 1 would only hit the limit again."""
+        retries = 0
+        while True:
+            try:
+                return self._fetch_page(page)
+            except (HttpError, NetworkError) as exc:
+                retryable = not isinstance(exc, HttpError) or exc.status in (429, 430) or exc.status >= 500
+                if not retryable or retries >= PAGE_RETRIES:
+                    raise
+                retries += 1
+                if len(self.http.rotator) > 1:
+                    wait = 1.0  # the next request goes out through another proxy
+                else:
+                    asked = getattr(exc, "retry_after", None)  # Retry-After, when the store sent one
+                    wait = min(60.0, max(asked + 0.5 if asked else 0, 2 * self.opts["page_delay_ms"] / 1000,
+                                         PAGE_RETRY_MIN_WAIT_S))
+                self.log(f"Page {page} of {self.store_name}: {exc}. Trying that page again in {wait:.0f}s")
+                self.ctx.sleep(wait)
+
     def _fetch_page(self, page: int) -> list:
         params: dict = {"limit": PAGE_SIZE, "page": page}
         if self.opts["cache_buster"]:
@@ -255,8 +310,7 @@ class ShopifyMonitor(BaseMonitor):
         endpoint = self.opts["endpoint"]
         resp = self.http.get(self.base + endpoint, params=params)
         if urlsplit(resp.url).path.rstrip("/").endswith("/password"):
-            raise MonitorError(f"{self.store_name} is password protected right now (it redirects to its "
-                               "password page). Alerts start once the store opens.")
+            raise _StoreLocked()
         if resp.status == 404:
             raise MonitorError(f"{self.host}{urlsplit(endpoint).path} returned 404 — this isn't a Shopify "
                                "store, or its product feed is disabled")
@@ -270,6 +324,41 @@ class ShopifyMonitor(BaseMonitor):
             raise MonitorError(f"{self.host} sent a web page instead of product data. The store may be "
                                "password protected or showing a bot check; try proxies or a longer delay.")
         return batch
+
+    # --- password page ------------------------------------------------------------------
+    def _wait_for_opening(self) -> None:
+        if not self.state.get("password_up"):
+            self.state["password_up"] = True
+            self.ctx.save_state()
+        if not self._locked_logged:
+            self._locked_logged = True
+            self.log(f"{self.store_name} is on its password page. You'll get an alert when it opens.")
+        self.ctx.set_status(f"{self.store_name}: password page up · waiting for it to open")
+
+    def _announce_opening(self, products: dict[str, dict]) -> None:
+        """The password page came down: say so once, with the newest products it opened with."""
+        self._locked_logged = False
+        self.log(f"{self.store_name} is open: its password page is gone")
+        alert = Alert(kind="available", title=f"{self.store_name} is open (password page removed)",
+                      url=self.base, store=self.store_name, key="store-open", content=self.ping)
+        listed = [p for p in products.values() if self.keywords.matches(*_haystack(p))]
+        listed.sort(key=lambda p: str(p.get("published_at") or ""), reverse=True)
+        lines = [f"[{_link_text(p.get('title') or 'Untitled')}]({self.base}/products/{p.get('handle') or ''})"
+                 for p in listed[:STORE_OPEN_LISTED]]
+        if len(listed) > STORE_OPEN_LISTED:
+            lines.append(f"… +{len(listed) - STORE_OPEN_LISTED} more")
+        alert.add_field("Products live", f"{len(products):,}")
+        _add_line_fields(alert, "Newest" if self.keywords.empty else "Newest matching", lines)
+        alert.add_link("Store", self.base)
+        alert.add_link("Cart", f"{self.base}/cart")
+        self.alert(alert)
+
+    def _report_partial(self, partial: dict[str, dict] | None) -> None:
+        """A later page failed for good: still report what changed on the pages that loaded,
+        since page 1 is where new products appear. The first scan must be complete, though."""
+        if partial and self.state.get("seeded") and not self.state.get("password_up"):
+            self._send(self._diff(partial, self.state["products"], complete=False))
+            self.ctx.save_state()
 
     # --- comparing ------------------------------------------------------------------
     def _skip_empty_feed(self, known_count: int) -> None:
@@ -331,14 +420,15 @@ class ShopifyMonitor(BaseMonitor):
         variants = _variants(product)
         available = [v for v in variants if v.get("available")]
         url = f"{self.base}/products/{product.get('handle') or ''}"
-        alert = Alert(kind=kind, title=product.get("title") or "Untitled", url=url,
-                      image=_product_image(product), price=_price_range(variants), store=self.store_name,
+        currency = self.state.get("currency")
+        alert = Alert(kind=kind, title=product.get("title") or "Untitled", url=url, image=_product_image(product),
+                      price=_price_range(variants, currency), store=self.store_name,
                       key=f"{product['id']}:{kind}", content=self.ping)
         alert.add_field("Stock", f"{len(available)}/{len(variants)} variants available")
         alert.add_field("Brand", str(product.get("vendor") or "")[:FIELD_LIMIT])
         if kind == "price":
-            lines = [f"{_variant_name(v)}: ~~{_money(old)}~~ -> **{_money(_price(v.get('price')))}**"
-                     for v, old in details]
+            lines = [f"{_variant_name(v)}: ~~{_money(old, currency)}~~ -> "
+                     f"**{_money(_price(v.get('price')), currency)}**" for v, old in details]
             _add_line_fields(alert, "Price Changes", _cap_lines(lines))
         elif kind == "new":
             heading = "Available" if available else "Sizes (all sold out)"
@@ -385,17 +475,26 @@ def _price(value) -> float | None:
         return None
 
 
-def _money(value: float | None) -> str:
-    return "?" if value is None else f"${value:,.2f}"
+def _money(value: float | None, currency: str | None = None) -> str:
+    """``$120.00`` for US dollars (or an unknown currency), ``GBP 120.00`` for any other."""
+    if value is None:
+        return "?"
+    amount = f"{value:,.2f}"
+    return f"${amount}" if currency in (None, "", "USD") else f"{currency} {amount}"
 
 
-def _price_range(variants: list[dict]) -> str:
+def _price_range(variants: list[dict], currency: str | None = None) -> str:
     prices = sorted({p for p in (_price(v.get("price")) for v in variants) if p is not None})
     if not prices:
         return ""
     if len(prices) == 1:
-        return _money(prices[0])
-    return f"{_money(prices[0])} – {_money(prices[-1])}"
+        return _money(prices[0], currency)
+    return f"{_money(prices[0], currency)} – {_money(prices[-1], currency)}"
+
+
+def _link_text(text: str) -> str:
+    """Text that can sit inside a Markdown link's [brackets]."""
+    return str(text).replace("[", "(").replace("]", ")")
 
 
 def _product_image(product: dict) -> str:

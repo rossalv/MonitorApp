@@ -399,6 +399,17 @@ function removeLayer(layer) {
 }
 
 /**
+ * A double-click that opens a layer (a task row, "New task", a delete button) lands its
+ * second click on the new layer's backdrop: that click must neither close the layer
+ * nor take focus out of it. Only the backdrop itself, not the dialog inside it.
+ */
+function ignoreSecondClick(backdrop) {
+  backdrop.addEventListener('mousedown', (event) => {
+    if (event.detail > 1 && event.target === backdrop) event.preventDefault();
+  });
+}
+
+/**
  * Open a modal dialog. Returns {el, body, footer, lead, setTitle, setFooter, close}.
  * `lead` is a slot left of the title (e.g. a back button).
  */
@@ -419,8 +430,9 @@ export function openModal({ title = '', subtitle = '', size = 'md', className = 
   const backdrop = h('div', { class: 'modal-backdrop' }, el);
   let pointerDownOnBackdrop = false;
   backdrop.addEventListener('pointerdown', (event) => { pointerDownOnBackdrop = event.target === backdrop; });
+  ignoreSecondClick(backdrop);
   backdrop.addEventListener('click', (event) => {
-    if (event.target === backdrop && pointerDownOnBackdrop) layer.close();
+    if (event.target === backdrop && pointerDownOnBackdrop && event.detail <= 1) layer.close();
   });
 
   let closed = false;
@@ -484,7 +496,8 @@ export function openDrawer({ className = '', label = 'Details', onClose = null }
   for (const layer of [...layers]) if (layer.kind === 'drawer') layer.close();
   const returnFocus = document.activeElement;
   const el = h('aside', { class: ['drawer', className], role: 'dialog', 'aria-modal': 'true', 'aria-label': label, tabindex: '-1' });
-  const scrim = h('div', { class: 'drawer-scrim', onclick: () => layer.close() });
+  const scrim = h('div', { class: 'drawer-scrim', onclick: (event) => { if (event.detail <= 1) layer.close(); } });
+  ignoreSecondClick(scrim);
   let closed = false;
   const layer = {
     kind: 'drawer', el, onClose,

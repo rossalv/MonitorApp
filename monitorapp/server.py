@@ -2,9 +2,12 @@
 Events stream for live updates. Listens on 127.0.0.1 only.
 
 Security for a localhost app: requests must carry a Host of 127.0.0.1/localhost
-(blocks DNS-rebinding), and anything that changes state must send the
-``X-MonitorApp`` header with a JSON body, which a web page on another origin
-cannot do without a CORS preflight that this server never approves.
+(blocks DNS-rebinding), and every API request (reads too, except /api/ping) must
+send the ``X-MonitorApp: 1`` header, which a web page on another origin cannot do
+without a CORS preflight that this server never approves, and which a monitor
+redirected here by a store never sends. Writes also need a JSON body and no
+foreign Origin. The event stream (EventSource can't send headers) refuses
+browsers that say the request is not same-origin.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import APP_NAME, __version__
 from .engine import ApiError, Engine
+from .util import scrub_surrogates
 
 log = logging.getLogger("monitorapp.server")
 
@@ -62,6 +66,7 @@ class App:
         add("POST", "/api/tasks/(?P<tid>[\\w-]+)/start", lambda q, b, tid: self._ok(e.start_task(tid)))
         add("POST", "/api/tasks/(?P<tid>[\\w-]+)/stop", lambda q, b, tid: self._ok(e.stop_task(tid)))
         add("POST", "/api/tasks/(?P<tid>[\\w-]+)/duplicate", lambda q, b, tid: e.duplicate_task(tid))
+        add("POST", "/api/tasks/(?P<tid>[\\w-]+)/reset-state", lambda q, b, tid: e.reset_state(tid))
         add("GET", "/api/proxies", lambda q, b: e.list_proxy_lists())
         add("POST", "/api/proxies", lambda q, b: e.save_proxy_list(b))
         add("POST", "/api/proxies/test", lambda q, b: e.test_proxies(b))
@@ -106,6 +111,7 @@ class App:
             "version": __version__,
             "meta": e.meta(),
             "settings": e.get_settings(),
+            "discord_health": e.get_discord_health(),
             "tasks": e.list_tasks(),
             "proxy_lists": e.list_proxy_lists(),
             "alerts": e.list_alerts(100),
@@ -156,6 +162,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- helpers ---------------------------------------------------------------
     def _send(self, status: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
+        self._responded = True
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -175,7 +182,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _json(self, status: int, data: Any) -> None:
-        self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+        # ASCII with \u escapes: a lone surrogate from a store's data can't break the reply.
+        self._send(status, json.dumps(data).encode("ascii"), "application/json; charset=utf-8")
 
     def _host_ok(self) -> bool:
         host = (self.headers.get("Host") or "").lower()
@@ -203,6 +211,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str) -> None:
         self._body_read = False  # the handler object is reused for every request on a connection
+        self._responded = False
         try:
             if not self._host_ok():
                 self._send(403, b"Forbidden host", "text/plain")
@@ -210,6 +219,10 @@ class Handler(BaseHTTPRequestHandler):
             parts = urlsplit(self.path)
             path = parts.path
             if path == "/api/events":
+                site = self.headers.get("Sec-Fetch-Site")
+                if site is not None and site != "same-origin":
+                    self._json(403, {"error": "Cross-site request refused"})
+                    return
                 self._events()
                 return
             if path.startswith("/api/"):
@@ -221,13 +234,21 @@ class Handler(BaseHTTPRequestHandler):
             self._static(path)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
+        except Exception:
+            log.exception("Error while handling %s %s", method, self.path)
+            self.close_connection = True
+            if not self._responded:
+                try:
+                    self._send(500, b"Internal error", "text/plain")
+                except OSError:
+                    pass
 
     def _api(self, method: str, path: str, query: dict) -> None:
+        if self.headers.get("X-MonitorApp") != "1" and not (method == "GET" and path == "/api/ping"):
+            self._json(403, {"error": "Missing X-MonitorApp header"})
+            return
         body: Any = {}
         if method != "GET":
-            if self.headers.get("X-MonitorApp") != "1":
-                self._json(403, {"error": "Missing X-MonitorApp header"})
-                return
             origin = self.headers.get("Origin")
             if origin and urlsplit(origin).netloc.lower() not in self.allowed_hosts:
                 self._json(403, {"error": "Cross-origin request refused"})
@@ -249,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(415, {"error": "Expected application/json"})
                     return
                 try:
-                    body = json.loads(raw.decode("utf-8"))
+                    body = scrub_surrogates(json.loads(raw.decode("utf-8")))
                 except (ValueError, UnicodeDecodeError):
                     self._json(400, {"error": "Invalid JSON"})
                     return
@@ -288,6 +309,7 @@ class Handler(BaseHTTPRequestHandler):
         bus = self.app.engine.bus
         q = bus.subscribe()
         try:
+            self._responded = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -305,8 +327,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b": keep-alive\n\n")
                     self.wfile.flush()
                     continue
-                payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-                self.wfile.write(f"event: {event}\ndata: {payload}\n\n".encode("utf-8"))
+                payload = json.dumps(data, separators=(",", ":"))  # ASCII: see _json
+                self.wfile.write(f"event: {event}\ndata: {payload}\n\n".encode("ascii"))
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
@@ -320,6 +342,14 @@ class Server(ThreadingHTTPServer):
     # SO_REUSEADDR lets two programs share a port on Windows, so only use it elsewhere.
     allow_reuse_address = sys.platform != "win32"
     closing = False
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Browsers drop and reset kept-alive connections all the time (WinError 10053/10054):
+        # not worth a traceback in the console window the user keeps open.
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            log.debug("connection from %s dropped", client_address)
+            return
+        log.exception("Error while handling a request from %s", client_address)
 
 
 def make_server(app: App, host: str = "127.0.0.1", port: int = 8686, tries: int = 20) -> Server:

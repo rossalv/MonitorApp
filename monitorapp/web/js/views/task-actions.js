@@ -31,7 +31,12 @@ export function toggleTask(task) {
   return task.running ? stopTask(task) : startTask(task);
 }
 
+const duplicating = new Set(); // ids of tasks being copied right now
+
+/** Copy a task. A click while its copy is still being made does nothing (no second copy). */
 export async function duplicateTask(task) {
+  if (duplicating.has(task.id)) return null;
+  duplicating.add(task.id);
   try {
     const view = await api.post(`${taskPath(task.id)}/duplicate`);
     store.upsertTasks([view]);
@@ -40,6 +45,28 @@ export async function duplicateTask(task) {
   } catch (err) {
     toast(err.message, { type: 'error' });
     return null;
+  } finally {
+    duplicating.delete(task.id);
+  }
+}
+
+/** Make a task forget everything it has seen: its next check is a silent baseline again. */
+export async function resetTaskState(task) {
+  const ok = await confirmDialog({
+    title: 'Reset what this task has seen?',
+    message: h('p', { class: 'confirm-message' },
+      h('strong', null, task.name), ' forgets every product and page it has seen. Its next check records the store again without sending alerts; after that it alerts on changes as usual.'),
+    confirmLabel: 'Reset',
+  });
+  if (!ok) return false;
+  try {
+    const view = await api.post(`${taskPath(task.id)}/reset-state`);
+    store.upsertTasks([view]);
+    toast(view.running ? `“${view.name}” is starting over` : `“${view.name}” starts over when you start it`);
+    return true;
+  } catch (err) {
+    toast(err.message, { type: 'error' });
+    return false;
   }
 }
 

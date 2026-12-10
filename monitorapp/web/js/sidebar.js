@@ -70,8 +70,10 @@ export function createSidebar() {
   }
   function updateIssues() {
     const bad = [...store.tasks.values()].filter((t) => t.status === 'error').length;
-    issueDot.hidden = bad === 0;
-    const label = bad ? `Tasks, ${bad} with errors` : 'Tasks';
+    const discordDown = store.discordFailing();
+    issueDot.hidden = bad === 0 && !discordDown;
+    const notes = [bad ? `${bad} with errors` : '', discordDown ? 'Discord isn’t receiving alerts' : ''].filter(Boolean);
+    const label = ['Tasks', ...notes].join(', ');
     setTip(links.get('tasks'), label);
     links.get('tasks').setAttribute('aria-label', label);
   }
@@ -83,6 +85,7 @@ export function createSidebar() {
 
   store.on('unread', updateUnread);
   store.on('tasks', updateIssues);
+  store.on('discord-health', updateIssues);
   store.on('reset', () => {
     updateIssues();
     setText(version, store.version ? `v${store.version}` : '');

@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -35,18 +36,25 @@ class Storage:
         self.state_dir = self.dir / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self.set_aside: list[tuple[str, str]] = []  # (file, backup) of data files that were not JSON
 
     # -- generic -----------------------------------------------------------------
     def _path(self, name: str) -> Path:
         return self.dir / f"{name}.json"
 
     def load(self, name: str, default: Any) -> Any:
+        """Raises OSError if the file exists but can't be read (see ``read_json``)."""
         with self._lock:
-            return read_json(self._path(name), default)
+            return read_json(self._path(name), default,
+                             on_corrupt=lambda path, backup: self.set_aside.append((path.name, backup.name)))
 
     def save(self, name: str, data: Any) -> None:
         with self._lock:
             write_json(self._path(name), data)
+
+    def delete(self, name: str) -> None:
+        with self._lock:
+            _remove(self._path(name))
 
     # -- settings ----------------------------------------------------------------
     def load_settings(self) -> dict:
@@ -63,6 +71,7 @@ class Storage:
         return self.state_dir / f"{task_id}.json"
 
     def load_state(self, task_id: str) -> dict:
+        """Raises OSError if the file exists but can't be read."""
         data = read_json(self._state_path(task_id), {})
         return data if isinstance(data, dict) else {}
 
@@ -70,7 +79,18 @@ class Storage:
         write_json(self._state_path(task_id), state)
 
     def delete_state(self, task_id: str) -> None:
+        _remove(self._state_path(task_id))
+
+
+def _remove(path: Path) -> None:
+    """Delete a file if it exists, retrying briefly while Windows antivirus holds it."""
+    for attempt in range(6):
         try:
-            os.remove(self._state_path(task_id))
+            os.remove(path)
+            return
         except FileNotFoundError:
-            pass
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))

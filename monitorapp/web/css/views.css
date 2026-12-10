@@ -32,6 +32,25 @@
 .meter { position: absolute; left: 16px; right: 16px; bottom: 0; height: 2px; border-radius: 2px; background: transparent; overflow: hidden; }
 .meter-fill { display: block; height: 100%; background: var(--green); border-radius: inherit; transition: width .4s var(--ease); }
 
+/* "Discord isn't receiving alerts" banner */
+.issue-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-bottom: 18px;
+  border-radius: var(--radius);
+  background: var(--red-soft);
+  border: 1px solid color-mix(in srgb, var(--red) 30%, transparent);
+  color: var(--red-text);
+  animation: rise-in .25s var(--ease);
+}
+.issue-banner > .icon { flex: none; }
+.issue-banner-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.issue-banner-text strong { font-weight: 650; overflow-wrap: anywhere; }
+.issue-banner-text span { color: var(--text-2); }
+.issue-banner .btn { flex: none; }
+
 /* "Connect Discord" card */
 .setup-card {
   position: relative;
@@ -243,6 +262,10 @@
 .mini-label { color: var(--muted); font-size: 11.5px; font-weight: 550; }
 .mini-value { display: block; margin-top: 2px; font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-value.is-bad { color: var(--red-text); }
+.drawer-note { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; font-size: 12.5px; font-weight: 550; line-height: 1.45; }
+.drawer-note .icon { flex: none; margin-top: 1px; }
+.drawer-note.is-bad { color: var(--red-text); }
+.drawer-help { margin-bottom: 10px; color: var(--muted); font-size: 12.5px; line-height: 1.5; text-wrap: pretty; }
 
 .error-box {
   display: flex;
@@ -338,6 +361,19 @@
   font-weight: 650;
   letter-spacing: .01em;
 }
+.alert-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.delivery-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 650;
+}
+.delivery-badge.is-failed { background: var(--red-soft); color: var(--red-text); }
+.delivery-badge.is-retrying { background: var(--amber-soft); color: color-mix(in srgb, var(--amber-text) 85%, var(--text)); }
 .alert-price { font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
 .alert-title {
   display: inline-flex;

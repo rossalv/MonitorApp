@@ -2,7 +2,7 @@
 // between pages (#/tasks, #/activity, #/proxies, #/logs, #/settings).
 
 import { api, connectEvents } from './api.js';
-import { store } from './store.js';
+import { ALERT_LIMIT, store } from './store.js';
 import { h, hasOpenLayer, initUi, toast } from './ui.js';
 import { logoMark } from './icons.js';
 import { applyTheme } from './theme.js';
@@ -14,8 +14,6 @@ import { createProxiesView } from './views/proxies.js';
 import { createLogsView } from './views/logs.js';
 import { createSettingsView } from './views/settings.js';
 import { openTaskEditor } from './views/task-editor.js';
-
-const ALERTS_TO_LOAD = 300; // the server keeps this many; bootstrap only sends 100
 
 const views = new Map();
 const scrollPositions = new Map();
@@ -79,7 +77,7 @@ function startLive() {
     try {
       const [boot, alerts] = await Promise.all([
         api.get('/api/bootstrap'),
-        api.get(`/api/alerts?limit=${ALERTS_TO_LOAD}`).catch(() => null),
+        api.get(`/api/alerts?limit=${ALERT_LIMIT}`).catch(() => null), // bootstrap only has the latest 100
       ]);
       applyTheme(boot.settings?.theme || 'system');
       store.load(boot, alerts);
@@ -115,11 +113,33 @@ function startLive() {
   }, 2500);
 }
 
+// A check can send many alerts at once (a restock, a new drop): one chime and one
+// notification per burst, not one per alert. A fixed window, so a steady stream of
+// alerts can't hold them back forever.
+const CHIME_GAP_MS = 1500;
+const NOTIFY_WINDOW_MS = 400;
+let lastChime = -Infinity;
+let pendingNotes = [];
+let noteTimer = 0;
+
 function onAlerts({ added }) {
-  for (const alert of added) {
-    if (store.settings.sound) playChime();
-    if (store.settings.desktop_notifications) desktopNotify(alert, () => { location.hash = '#/activity'; });
+  if (!added.length) return;
+  const now = performance.now();
+  if (store.settings.sound && now - lastChime > CHIME_GAP_MS) {
+    lastChime = now;
+    playChime();
   }
+  if (store.settings.desktop_notifications) {
+    pendingNotes.push(...added);
+    if (!noteTimer) noteTimer = setTimeout(flushNotes, NOTIFY_WINDOW_MS);
+  }
+}
+
+function flushNotes() {
+  const batch = pendingNotes;
+  pendingNotes = [];
+  noteTimer = 0;
+  desktopNotify(batch, () => { location.hash = '#/activity'; });
 }
 
 // --- screens ------------------------------------------------------------------------------

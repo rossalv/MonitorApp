@@ -62,3 +62,23 @@ class EventBus:
         self.alerts.append(entry)
         self.publish("alert", entry)
         return entry
+
+    def restore_alerts(self, saved: list[dict]) -> None:
+        """Load the saved alert history. New ids continue after the highest saved one,
+        so an id never names two alerts."""
+        self.alerts.extend(saved)
+        top = max((a["id"] for a in self.alerts if isinstance(a.get("id"), int)), default=0)
+        self._seq = itertools.count(max(top + 1, next(self._seq)))
+
+    def update_alert(self, alert_id: Any, **changes: Any) -> dict | None:
+        """Change fields of a recent alert in place and publish ``alert_updated``
+        ({"id", **changes}) if anything changed. Returns the alert, or None if it is
+        no longer in the history. Only change keys the alert already has: another
+        thread may be serialising it at the same moment."""
+        for entry in reversed(list(self.alerts)):  # copy: other threads append
+            if entry.get("id") == alert_id:
+                if any(entry.get(k) != v for k, v in changes.items()):
+                    entry.update(changes)
+                    self.publish("alert_updated", {"id": alert_id, **changes})
+                return entry
+        return None

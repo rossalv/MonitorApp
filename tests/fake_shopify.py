@@ -37,10 +37,13 @@ class FakeShopify:
           "429" | "404"
     """
 
-    def __init__(self, products: list[dict] | None = None, name: str | None = "Mock &amp; Co"):
+    def __init__(self, products: list[dict] | None = None, name: str | None = "Mock &amp; Co",
+                 currency: str | None = "USD"):
         self.products = list(products or [])
         self.name = name          # None makes /meta.json answer 404
+        self.currency = currency  # None leaves it out of /meta.json
         self.mode = "ok"
+        self.fail_pages: dict[int, list[int]] = {}  # feed page -> statuses to answer first, one per request
         self.requests: list[str] = []   # paths with query string, in order
 
     def product(self, pid: int) -> dict:
@@ -57,7 +60,10 @@ class FakeShopify:
         if parts.path == "/meta.json":
             if self.name is None:
                 return 404, {"Content-Type": "text/plain"}, b"not found"
-            return json_response({"name": self.name, "myshopify_domain": "mock.myshopify.com"})
+            meta = {"name": self.name, "myshopify_domain": "mock.myshopify.com"}
+            if self.currency is not None:
+                meta["currency"] = self.currency
+            return json_response(meta)
         if parts.path == "/password":
             return html_response("<html><body>Opening soon. Enter store password</body></html>")
         if not parts.path.endswith("products.json"):
@@ -72,5 +78,8 @@ class FakeShopify:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         query = parse_qs(parts.query)
         page, limit = int(query["page"][0]), min(int(query["limit"][0]), 250)
+        if self.fail_pages.get(page):
+            status = self.fail_pages[page].pop(0)
+            return json_response({"errors": f"error {status}"}, status=status, headers={"Retry-After": "0"})
         batch = self.products[(page - 1) * limit: page * limit]
         return 200, {"Content-Type": "application/json; charset=utf-8"}, json.dumps({"products": batch}).encode()

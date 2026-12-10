@@ -2,13 +2,13 @@
 
 import { api } from '../api.js';
 import { store } from '../store.js';
-import { emptyState, h, pageHeader, replaceContent, toast } from '../ui.js';
+import { debounce, emptyState, h, pageHeader, replaceContent, toast } from '../ui.js';
 import { fmtNumber } from '../format.js';
 import { icon } from '../icons.js';
 import { art } from '../art.js';
 import { logLine } from './log-line.js';
 
-const MAX_LINES = 1500; // the DOM never holds more than this many lines
+const MAX_LINES = 1500; // the DOM never holds more than this many lines (the store keeps as many)
 const LEVELS = [
   { value: 'info', label: 'Info' },
   { value: 'warning', label: 'Warnings' },
@@ -28,10 +28,10 @@ export function createLogsView() {
 
   const search = h('input', { type: 'search', class: 'input', placeholder: 'Search logs', 'aria-label': 'Search logs',
     dataset: { search: '' }, autocomplete: 'off', spellcheck: 'false' });
-  search.addEventListener('input', () => {
+  search.addEventListener('input', debounce(() => {
     filters.query = search.value.trim().toLowerCase();
-    rebuild();
-  });
+    applyFilters();
+  }, 150));
   const levelChips = h('div', { class: 'chip-group', role: 'group', 'aria-label': 'Filter by level' },
     LEVELS.map((level) => {
       const chip = h('button', { type: 'button', class: `chip level-chip lvl-${level.value}`, 'aria-pressed': 'true' },
@@ -40,14 +40,14 @@ export function createLogsView() {
         if (filters.levels.has(level.value)) filters.levels.delete(level.value);
         else filters.levels.add(level.value);
         chip.setAttribute('aria-pressed', String(filters.levels.has(level.value)));
-        rebuild();
+        applyFilters();
       });
       return chip;
     }));
   const taskSelect = h('select', { class: 'select select-sm', 'aria-label': 'Filter by task' });
   taskSelect.addEventListener('change', () => {
     filters.task = taskSelect.value;
-    rebuild();
+    applyFilters();
   });
   const countEl = h('span', { class: 'toolbar-count' });
   const toolbar = h('div', { class: 'toolbar' },
@@ -100,28 +100,62 @@ export function createLogsView() {
     return `${entry.msg} ${entry.task_name || ''}`.toLowerCase().includes(filters.query);
   }
 
+  // One line per stored entry, built once; filters only hide and show them, so typing
+  // in the search box stays instant with a full console.
+  let shown = 0; // visible lines
+  const lineFor = (entry) => {
+    const line = logLine(entry);
+    line.hidden = !matches(entry);
+    if (!line.hidden) shown += 1;
+    return line;
+  };
+
   function rebuild() {
-    const lines = store.logs.filter(matches).slice(-MAX_LINES).map((e) => logLine(e));
-    consoleEl.replaceChildren(...lines);
+    shown = 0;
+    consoleEl.replaceChildren(...store.logs.slice(-MAX_LINES).map(lineFor));
+    updateState();
+    scrollToEnd();
+  }
+
+  function applyFilters() {
+    const entries = store.logs.slice(-MAX_LINES);
+    const lines = consoleEl.children;
+    const inStep = lines.length === entries.length
+      && (!lines.length || lines[0].dataset.id === String(entries[0].id));
+    if (!inStep) {
+      rebuild();
+      return;
+    }
+    shown = 0;
+    entries.forEach((entry, i) => {
+      const hide = !matches(entry);
+      if (lines[i].hidden !== hide) lines[i].hidden = hide;
+      if (!hide) shown += 1;
+    });
     updateState();
     scrollToEnd();
   }
 
   function append(entries) {
-    const fresh = entries.filter(matches);
-    if (!fresh.length) return;
+    if (!entries.length) return;
     const stick = !paused && nearBottom();
-    consoleEl.append(...fresh.map((e) => logLine(e)));
+    const before = shown;
+    consoleEl.append(...entries.map(lineFor));
+    const addedVisible = shown - before;
     let extra = consoleEl.childElementCount - MAX_LINES;
-    while (extra-- > 0) consoleEl.firstElementChild.remove();
+    while (extra-- > 0) {
+      const first = consoleEl.firstElementChild;
+      if (!first.hidden) shown -= 1;
+      first.remove();
+    }
     updateState();
+    if (!addedVisible) return;
     if (stick) scrollToEnd();
     else if (!nearBottom()) jumpBtn.hidden = false;
   }
 
   function updateState() {
     const total = store.logs.length;
-    const shown = consoleEl.childElementCount;
     empty.hidden = total > 0;
     toolbar.hidden = total === 0;
     consoleWrap.hidden = total === 0;

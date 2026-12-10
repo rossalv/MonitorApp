@@ -2,10 +2,12 @@
 // Views subscribe to topics and patch only what changed.
 //
 // Topics: reset, tasks {changed?, removed?, reordered?}, logs {added}, logs-cleared,
-//         alerts {added}, alerts-cleared, settings, proxies, connection, unread
+//         alerts {added}, alert-updated {alert}, alerts-cleared, settings, proxies,
+//         discord-health, connection, unread
 
 const LOG_LIMIT = 1500;
-const ALERT_LIMIT = 300;
+export const ALERT_LIMIT = 300; // the server keeps this many too
+const NO_HEALTH = { ok: null, error: '', ts: null };
 const SEEN_KEY = 'monitorapp.alertsSeenAt';
 
 function readLocal(key) {
@@ -38,6 +40,7 @@ class Store {
     this.meta = { monitor_types: [], http_backends: {}, impersonate_choices: [] };
     this.types = new Map();
     this.settings = {};
+    this.discordHealth = NO_HEALTH; // ok: null = nothing sent yet, false = alerts aren't reaching Discord
     this.tasks = new Map();
     this.order = [];
     this.proxyLists = [];
@@ -69,6 +72,7 @@ class Store {
     this.meta = boot.meta || this.meta;
     this.types = new Map((this.meta.monitor_types || []).map((t) => [t.type, t]));
     this.settings = boot.settings || {};
+    this.discordHealth = boot.discord_health || NO_HEALTH;
     this.tasks = new Map((boot.tasks || []).map((t) => [t.id, t]));
     this.order = (boot.tasks || []).map((t) => t.id);
     this.proxyLists = boot.proxy_lists || [];
@@ -105,6 +109,9 @@ class Store {
       case 'alert':
         this.addAlert(data);
         break;
+      case 'alert_updated':
+        this.updateAlert(data);
+        break;
       case 'alerts_cleared':
         this.alerts = [];
         this.emit('alerts-cleared');
@@ -115,6 +122,10 @@ class Store {
         break;
       case 'proxies':
         this.setProxyLists(data);
+        break;
+      case 'discord_health':
+        this.discordHealth = data || NO_HEALTH;
+        this.emit('discord-health');
         break;
       default:
         break;
@@ -185,6 +196,20 @@ class Store {
     if (this.alerts.length > ALERT_LIMIT) this.alerts.length = ALERT_LIMIT;
     this.emit('alerts', { added: [alert] });
     this.emit('unread');
+  }
+
+  /** {id, ...changes}, e.g. its Discord delivery status. Ids are never reused, so the id is enough. */
+  updateAlert({ id, ...changes } = {}) {
+    const idx = this.alerts.findIndex((a) => a.id === id);
+    if (idx === -1) return;
+    const alert = { ...this.alerts[idx], ...changes };
+    this.alerts[idx] = alert;
+    this.emit('alert-updated', { alert });
+  }
+
+  /** Discord isn't taking alerts (deleted webhook, wrong URL...): the last delivery finally failed. */
+  discordFailing() {
+    return this.discordHealth?.ok === false;
   }
 
   setSettings(settings) {

@@ -3,34 +3,45 @@ per transition, all against a page served on 127.0.0.1."""
 
 from __future__ import annotations
 
+import time
 from contextlib import contextmanager
 
 import pytest
 
 from monitorapp.http import HAVE_CURL_CFFI, HttpError, RateLimited
-from monitorapp.monitors import load_plugins
+from monitorapp.monitors import MonitorError, load_plugins
 from monitorapp.monitors.page import EXCERPT_LIMIT, PageMonitor, parse_page, visible_lines
 from tests.helpers import make_ctx, serve
 
+PRODUCT_PATH = "/products/blue-hoodie"
+
 
 class Site:
-    """A page whose HTML (and status) the test changes between checks."""
+    """A page whose HTML (and status) the test changes between checks. Setting
+    ``redirect`` sends the page's visitors elsewhere on the site, where ``pages`` (or a
+    plain page) answers."""
 
     def __init__(self, html: str) -> None:
         self.html = html
         self.status = 200
         self.headers: dict = {}
         self.url = ""
+        self.redirect: str | None = None
+        self.pages: dict[str, str] = {}
 
     def route(self, handler):
-        return self.status, {"Content-Type": "text/html; charset=utf-8", **self.headers}, self.html.encode()
+        path = handler.path.split("?", 1)[0]
+        if path == PRODUCT_PATH and self.redirect:
+            return 302, {"Location": self.redirect}, b""
+        body = self.pages.get(path, "<p>Somewhere else</p>") if path != PRODUCT_PATH else self.html
+        return self.status, {"Content-Type": "text/html; charset=utf-8", **self.headers}, body.encode()
 
 
 @contextmanager
 def site(html: str = "<p>Hello</p>"):
     s = Site(html)
     with serve(s.route) as base:
-        s.url = f"{base}/products/blue-hoodie"
+        s.url = f"{base}{PRODUCT_PATH}"
         yield s
 
 
@@ -134,6 +145,35 @@ def test_parse_page_reads_title_and_share_image():
     assert parse_page("<p>x</p>", "https://example.com/").title == ""
 
 
+def test_broken_markup_is_read_like_a_browser_would():
+    assert visible_lines('<p title="a > b">Shown</p><div x-show=\'n > 0\'>Too</div>') == ["Shown", "Too"]
+    # An element that is never closed doesn't hide the rest of the page.
+    assert visible_lines("<p>Before</p><script>never closed<p>After</p>") == ["Before", "never closed", "After"]
+    assert visible_lines("<p>Before</p><!-- never closed <p>After</p>") == ["Before", "After"]
+    # A tag that never ends takes the rest of the page with it.
+    assert visible_lines("<p>Before</p><a href='x") == ["Before"]
+    assert visible_lines('<p>One</p><a title="unclosed>Two</a><p>Three</p>') == ["One", "Two", "Three"]
+    parsed = parse_page('<head><script>var t = "<title>Not it</title>";</script><title>A<!-- x -->B</title>'
+                        '<script>"<meta property=og:image content=/not-it.jpg>"</script>'
+                        '<meta content="/it.jpg" data-x property="og:image"></head>', "https://example.com/p")
+    assert (parsed.title, parsed.image) == ("A B", "https://example.com/it.jpg")
+
+
+N = 40_000  # about 300 KB each: the old regexes needed from 10 seconds to minutes for each of these
+
+
+@pytest.mark.parametrize("hostile", [
+    "<script>" * N, "<!--" * N, "<![CDATA[" * N, "<meta " * N, "<a x" * N, "<title>" * N, "<head>" * N,
+    '<p "' * (N + 1) + ">", "<meta " + "a" * 300_000 + ">", ("<meta " + "a" * 4000 + ">") * 75,
+    "<meta " + " a" * 150_000 + ">", "<meta content=" + "'" * 100_001 + ">",
+], ids=lambda h: repr(h[:12]))
+def test_hostile_pages_are_read_in_linear_time(hostile):
+    """A check holds Python's GIL while it parses: a slow parse would freeze the whole app."""
+    started = time.perf_counter()
+    parse_page(hostile, "https://example.com/")
+    assert time.perf_counter() - started < 1.0
+
+
 # --- text appears --------------------------------------------------------------------------
 def test_appears_fires_once_per_transition():
     with site(SOLD_OUT) as s:
@@ -161,7 +201,7 @@ def test_appears_fires_once_per_transition():
         s.html = IN_STOCK
         monitor.check()
         assert cap.kinds() == ["available", "available"]
-        assert monitor.state == {"found": True}
+        assert monitor.state == {"found": True, "landed_on": ["127.0.0.1", PRODUCT_PATH]}
         assert cap.dirty >= 4
 
 
@@ -171,7 +211,7 @@ def test_appears_is_silent_when_the_text_is_already_there():
         monitor.check()
         monitor.check()
         assert cap.alerts == []
-        assert monitor.state == {"found": True}
+        assert monitor.state["found"] is True
 
 
 def test_state_survives_a_restart_without_re_alerting():
@@ -244,13 +284,88 @@ def test_disappears_fires_once_per_transition():
         s.html = IN_STOCK
         monitor.check()
         monitor.check()
-        assert cap.kinds() == ["sold_out"]
+        assert cap.kinds() == ["available"]   # "Sold out" going away is good news
         assert "is no longer on the page" in cap.alerts[0].description
         s.html = SOLD_OUT
         monitor.check()                       # back: re-arms, no alert
         s.html = IN_STOCK
         monitor.check()
-        assert cap.kinds() == ["sold_out", "sold_out"]
+        assert cap.kinds() == ["available", "available"]
+
+
+@pytest.mark.parametrize("mode, text, kind", [
+    ("appears", "Add to cart", "available"), ("disappears", "Sold out", "available"),
+    ("disappears", "Notify me when available", "available"), ("disappears", "Add to cart", "sold_out"),
+    ("appears", "Out of stock", "sold_out"),
+])
+def test_the_alert_says_whether_it_can_be_bought(mode, text, kind):
+    with site(page("<p>Nothing yet</p>")) as s:
+        monitor, cap = start(s.url, mode=mode, text=text)
+        s.html = page("<p>Nothing yet</p>") if mode == "appears" else page(f"<p>{text}</p>")
+        monitor.check()
+        s.html = page(f"<p>{text}</p>") if mode == "appears" else page("<p>Nothing yet</p>")
+        monitor.check()
+        assert cap.kinds() == [kind]
+
+
+# --- pages that are not the page ---------------------------------------------------------------
+@pytest.mark.parametrize("where", ["/password", "/throttle/queue", "/challenge"])
+def test_password_queue_and_bot_check_pages_are_not_read_as_the_page(where):
+    with site(SOLD_OUT) as s:
+        s.pages[where] = page("<p>Opening soon</p>", title="Queue")
+        monitor, cap = start(s.url, mode="disappears", text="Sold out")
+        monitor.check()
+        saved = dict(monitor.state)
+        s.redirect = where
+        with pytest.raises(MonitorError, match="password, queue or bot-check page"):
+            monitor.check()
+        assert monitor.state == saved
+        s.redirect = None
+        monitor.check()
+        assert cap.alerts == []
+
+
+def test_text_appearing_is_not_re_alerted_after_every_queue_blip():
+    with site(SOLD_OUT) as s:
+        s.pages["/password"] = page("<p>Enter store password</p>", title="Store - Opening Soon")
+        monitor, cap = start(s.url, text="Add to cart")
+        monitor.check()
+        s.html = IN_STOCK
+        for _ in range(3):
+            monitor.check()
+            s.redirect = "/password"
+            with pytest.raises(MonitorError):
+                monitor.check()
+            s.redirect = None
+        assert cap.kinds() == ["available"]
+
+
+def test_a_bot_check_served_as_the_page_is_skipped():
+    with site(SOLD_OUT) as s:
+        monitor, cap = start(s.url, mode="disappears", text="Sold out")
+        monitor.check()
+        s.html = page("<p>Checking your browser before accessing the site.</p>", title="Just a moment...")
+        with pytest.raises(MonitorError, match=r"showed a bot check \(“Just a moment\.\.\.”\)"):
+            monitor.check()
+        assert cap.alerts == [] and monitor.state["found"] is True
+
+
+def test_the_usual_redirect_is_followed_but_a_new_one_is_not():
+    with site(SOLD_OUT) as s:
+        s.redirect = "/en-us/products/blue-hoodie"     # e.g. the store's country version
+        s.pages[s.redirect] = SOLD_OUT
+        monitor, cap = start(s.url, mode="disappears", text="Sold out")
+        monitor.check()
+        assert monitor.state["landed_on"] == ["127.0.0.1", "/en-us/products/blue-hoodie"]
+        s.pages[s.redirect] = IN_STOCK
+        monitor.check()
+        assert cap.kinds() == ["available"]
+        s.redirect = "/"
+        with pytest.raises(MonitorError, match=r"redirected to 127.0.0.1/ instead of the usual page"):
+            monitor.check()
+        s.redirect = None   # the page itself, without the redirect, is always fine
+        monitor.check()
+        assert cap.kinds() == ["available"]
 
 
 # --- page changes ----------------------------------------------------------------------------

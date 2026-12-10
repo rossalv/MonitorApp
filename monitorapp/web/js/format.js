@@ -57,20 +57,26 @@ export function isToday(ts) {
   return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
 }
 
-/** Hide a proxy's password: "host:port:user:pass" -> "host:port:user:•••". */
+/**
+ * Hide a proxy's password: "host:port:user:pass" -> "host:port:user:•••". Reads the line
+ * in the same order as the server's parser (proxies.py), so a password holding ':' or '@'
+ * is hidden whole.
+ */
 export function maskProxy(line) {
   const text = String(line || '').trim();
-  const at = text.lastIndexOf('@');
-  if (at > -1) {
-    const auth = text.slice(0, at);
-    const colon = auth.lastIndexOf(':');
-    const schemeEnd = auth.indexOf('://');
-    if (colon > schemeEnd + 2) return `${auth.slice(0, colon)}:•••${text.slice(at)}`;
-    return text;
-  }
+  // user:pass@host:port, with or without a scheme: the user ends at the first ':'.
+  const userinfo = (rest, prefix = '') => {
+    const at = rest.lastIndexOf('@');
+    const colon = rest.indexOf(':');
+    return at > -1 && colon > -1 && colon < at ? `${prefix}${rest.slice(0, colon)}:•••${rest.slice(at)}` : null;
+  };
+  const scheme = text.match(/^[a-z][a-z0-9+.-]*:\/\//i);
+  if (scheme) return userinfo(text.slice(scheme[0].length), scheme[0]) ?? text;
+  const v6 = text.match(/^(\[[0-9a-f:.]+\]:[^:]*:[^:]*):/i); // [v6]:port:user:pass
+  if (v6) return `${v6[1]}:•••`;
   const parts = text.split(':');
-  if (parts.length === 4) return `${parts[0]}:${parts[1]}:${parts[2]}:•••`;
-  return text;
+  if (parts.length >= 4 && /^\s*\d+\s*$/.test(parts[1])) return `${parts.slice(0, 3).join(':')}:•••`; // host:port:user:pass
+  return userinfo(text) ?? text;
 }
 
 /** Only http(s) links may become hrefs. */

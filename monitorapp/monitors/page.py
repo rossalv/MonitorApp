@@ -12,14 +12,14 @@ import difflib
 import hashlib
 import html
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
 from ..util import host_of, normalize_url, truncate
-from .base import Alert, BaseMonitor, Field, register
+from .base import Alert, BaseMonitor, Field, MonitorError, register
 
-# Alert kind sent for each mode.
-MODE_KINDS = {"appears": "available", "disappears": "sold_out", "changes": "info"}
+MODES = ("appears", "disappears", "changes")
 
 LABEL_LIMIT = 48           # target label in the Tasks table
 CONTEXT_CHARS = 70         # text shown either side of a match
@@ -28,23 +28,34 @@ EXCERPT_LINES = 8          # changed lines shown in one alert
 EXCERPT_LINE_LIMIT = 160   # one changed line in the excerpt
 SAVED_TEXT_LIMIT = 100_000  # page text kept in the saved state to describe the next change
 
-# A tag's attributes; quoted values may contain ">" (e.g. x-show="count > 0"). The lookahead
-# keeps broken markup (a "<tag" with no ">" after it) from making the search quadratic.
-_ATTRS = r"""(?=[^>]*>)(?:[^>"']|"[^"]*"|'[^']*')*"""
-# Elements whose content is never shown (or not part of the page body).
-_HIDDEN_RE = re.compile(
-    rf"<(head|script|style|noscript|template|svg|iframe|object)\b{_ATTRS}>.*?</\1\s*>", re.I | re.S)
-_COMMENT_RE = re.compile(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>", re.S)
+# Watched text that means "you can't buy it": it disappearing is good news, it appearing bad news.
+_UNAVAILABLE_RE = re.compile(r"sold\s*out|out\s*of\s*stock|unavailable|notify\s*me|coming\s*soon|wait\s*list",
+                             re.I)
+# Where stores send visitors instead of the page during a drop: password page, waiting room, bot check.
+_INTERSTITIAL_PATHS = ("/password", "/challenge", "/checkpoint", "/queue")
+_BOT_CHECK_TITLE_RE = re.compile(r"^(?:just a moment|attention required|checking your browser|one more step"
+                                 r"|verifying you are human|pardon our interruption|robot or human)", re.I)
+
+# Markup is read in one forward pass (str.find and short anchored regexes), never with
+# patterns like "<script>.*?</script>" that rescan to the end of the page from every "<":
+# a page with thousands of unclosed tags would take minutes and, as Python's re holds the
+# GIL, freeze every other task, the Discord queue and the dashboard meanwhile.
+_HIDDEN_TAGS = frozenset("head script style noscript template svg iframe object".split())  # never shown
+_HEAD_SKIPPED = frozenset({"script", "style"})
+_BLOCK_TAGS = ("p div li ul ol dl dt dd h1 h2 h3 h4 h5 h6 tr td th table thead tbody tfoot caption section article "
+               "header footer main nav aside form fieldset legend figure figcaption blockquote pre address details "
+               "summary button option label select textarea").split()
 # Tags that start a new line on screen; any other tag is removed without a gap.
-_BREAK_RE = re.compile(
-    r"<(?:br|hr|/?(?:p|div|li|ul|ol|dl|dt|dd|h[1-6]|tr|td|th|table|thead|tbody|tfoot|caption|section|article"
-    r"|header|footer|main|nav|aside|form|fieldset|legend|figure|figcaption|blockquote|pre|address|details"
-    rf"|summary|button|option|label|select|textarea))\b{_ATTRS}>", re.I)
-# Like a browser, "<" only starts a tag before a letter, "/", "!" or "?": "under < $50" is text.
-_TAG_RE = re.compile(rf"</?[a-zA-Z]{_ATTRS}>|</?[a-zA-Z][^>]*>|<[!?][^>]*>")
-_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.I | re.S)
-_META_RE = re.compile(r"<meta\b[^>]*>", re.I)
-_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""")
+_BREAK_TAGS = frozenset(["br", "hr", *_BLOCK_TAGS, *(f"/{name}" for name in _BLOCK_TAGS)])
+# Like a browser, "<" only starts markup before a letter, "/", "!" or "?": "under < $50" is text.
+_MARKUP_START_RE = re.compile(r"<(?:!--|!\[CDATA\[|/?[a-zA-Z]|[!?])")
+_COMMENT_ENDS = {"<!--": "-->", "<![CDATA[": "]]>"}
+_TAG_NAME_RE = re.compile(r"<(/?)([a-zA-Z]\w*)")
+_QUOTE_OR_GT_RE = re.compile(r"""[>"']""")
+_CLOSERS = {name: re.compile(rf"</{name}\s*>", re.I) for name in _HIDDEN_TAGS}
+# The value is optional so that a name with no "=" after it is taken in one go: a required
+# "=" would make a long run of letters backtrack quadratically.
+_ATTR_RE = re.compile(r"""([\w:-]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
 _IMAGE_META = ("og:image", "og:image:secure_url", "twitter:image")
 _MD_SPECIAL_RE = re.compile(r"([\\*_~`|\[\]()])")
 
@@ -61,32 +72,107 @@ class Page:
         return " ".join(self.lines)
 
 
+def _tag_end(markup: str, start: int, last_quote: dict[str, int]) -> int:
+    """Index just after the ">" that closes the tag at ``markup[start]``, or -1 if the tag
+    runs to the end of the page. Quoted values may contain ">" (e.g. x-show="count > 0")."""
+    pos = start + 1
+    while True:
+        m = _QUOTE_OR_GT_RE.search(markup, pos)
+        if m is None:
+            return -1
+        char = m.group()
+        if char == ">":
+            return m.end()
+        if m.start() >= last_quote[char]:  # a quote never closed: the tag ends at the next ">"
+            gt = markup.find(">", m.end())
+            return -1 if gt < 0 else gt + 1
+        pos = markup.find(char, m.end()) + 1
+
+
+def _tokens(markup: str, skip: frozenset[str]) -> Iterator[tuple[str, str, str]]:
+    """Read a page in one forward pass, as ``(kind, name, text)`` pieces: ``("text", "", text)``,
+    ``("tag", "div" or "/div", raw tag)``, and ``("skipped", name, "")`` for an element in
+    ``skip``, jumped over whole. Every search either moves forward or is done once per page,
+    so the time grows linearly with the page's size however broken its markup is."""
+    last_quote = {'"': markup.rfind('"'), "'": markup.rfind("'")}
+    unclosed: set[str] = set()  # comment kinds and elements with no closer left in the page
+    pos = 0
+    while (m := _MARKUP_START_RE.search(markup, pos)) is not None:
+        start, opener = m.start(), m.group()
+        if start > pos:
+            yield "text", "", markup[pos:start]
+        comment_end = _COMMENT_ENDS.get(opener)
+        if comment_end and opener not in unclosed:
+            end = markup.find(comment_end, m.end())
+            if end >= 0:
+                yield "text", "", " "
+                pos = end + len(comment_end)
+                continue
+            unclosed.add(opener)
+        if opener[1] in "!?":  # <!DOCTYPE>, <?xml ?> or a comment that is never closed: up to the next ">"
+            gt = markup.find(">", start)
+            if gt < 0:
+                return  # like a browser, the rest of the page is part of the unfinished tag
+            pos = gt + 1
+            continue
+        end = _tag_end(markup, start, last_quote)
+        if end < 0:
+            return
+        slash, name = _TAG_NAME_RE.match(markup, start).groups()
+        name = name.lower()
+        pos = end
+        if not slash and name in skip and name not in unclosed:
+            close = _CLOSERS[name].search(markup, end)
+            if close is not None:
+                yield "skipped", name, ""
+                pos = close.end()
+                continue
+            unclosed.add(name)  # no closer after here, so none after a later opener either
+        yield "tag", slash + name, markup[start:end]
+    yield "text", "", markup[pos:]
+
+
 def visible_lines(markup: str) -> list[str]:
     """The text a visitor would read, as lines with whitespace collapsed."""
-    text = _COMMENT_RE.sub(" ", markup)
-    text = _HIDDEN_RE.sub("\n", text)
-    text = _BREAK_RE.sub("\n", text)
-    text = html.unescape(_TAG_RE.sub("", text))
-    lines = (" ".join(line.split()) for line in text.splitlines())
+    pieces = []
+    for kind, name, text in _tokens(markup, _HIDDEN_TAGS):
+        if kind == "text":
+            pieces.append(text)
+        elif kind == "skipped" or name in _BREAK_TAGS:
+            pieces.append("\n")
+    lines = (" ".join(line.split()) for line in html.unescape("".join(pieces)).splitlines())
     return [line for line in lines if line]
 
 
 def parse_page(markup: str, base_url: str) -> Page:
-    markup = _COMMENT_RE.sub(" ", markup)
-    found = _TITLE_RE.search(markup)
-    title = " ".join(html.unescape(_TAG_RE.sub("", found.group(1))).split()) if found else ""
-    return Page(title=title, lines=visible_lines(markup), image=_share_image(markup, base_url))
+    title: str | None = None
+    title_parts: list[str] | None = None  # set while inside <title>
+    image = ""
+    # <title> and the share image live in <head>, which visible_lines skips: read them separately.
+    for kind, name, text in _tokens(markup, _HEAD_SKIPPED):
+        if title_parts is not None:
+            if kind == "text":
+                title_parts.append(text)
+            elif name == "/title":
+                title, title_parts = "".join(title_parts), None
+        elif name == "title" and title is None:
+            title_parts = []
+        elif name == "meta" and not image:
+            image = _share_image(text, base_url)
+        if title is not None and image:
+            break
+    title = " ".join(html.unescape(title or "").split())
+    return Page(title=title, lines=visible_lines(markup), image=image)
 
 
-def _share_image(markup: str, base_url: str) -> str:
-    """The page's preview picture (``og:image``), used as the alert thumbnail."""
-    for tag in _META_RE.findall(markup):
-        attrs = {k.lower(): v.strip("\"'") for k, v in _ATTR_RE.findall(tag)}
-        kind = (attrs.get("property") or attrs.get("name") or "").lower()
-        if kind in _IMAGE_META and attrs.get("content"):
-            url = urljoin(base_url, html.unescape(attrs["content"]).strip())
-            if url.startswith(("http://", "https://")):
-                return url
+def _share_image(tag: str, base_url: str) -> str:
+    """The page's preview picture (``og:image``) if this ``<meta>`` tag holds it."""
+    attrs = {k.lower(): v.strip("\"'") for k, v in _ATTR_RE.findall(tag) if v}
+    kind = (attrs.get("property") or attrs.get("name") or "").lower()
+    if kind in _IMAGE_META and attrs.get("content"):
+        url = urljoin(base_url, html.unescape(attrs["content"]).strip())
+        if url.startswith(("http://", "https://")):
+            return url
     return ""
 
 
@@ -129,6 +215,22 @@ def change_excerpt(old: list[str], new: list[str]) -> tuple[list[str], list[str]
         (removed if side == "removed" else added).append(piece)
         used += len(piece) + 1
     return removed, added, 0
+
+
+def _alert_kind(mode: str, needle: str) -> str:
+    """"Add to cart" appearing or "Sold out" disappearing means it can be bought; the
+    opposite means it sold out."""
+    if mode == "changes":
+        return "info"
+    bad_news = (mode == "appears") == bool(_UNAVAILABLE_RE.search(needle))
+    return "sold_out" if bad_news else "available"
+
+
+def _where(url: str) -> list[str]:
+    """What tells two pages apart: the host (without "www.") and the path (without a final "/")."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return [host[4:] if host.startswith("www.") else host, parts.path.rstrip("/")]
 
 
 def _saved_lines(lines: list[str]) -> list[str]:
@@ -188,8 +290,9 @@ class PageMonitor(BaseMonitor):
     def __init__(self, ctx):
         super().__init__(ctx)
         self.url = self.config["url"]
-        self.mode = self.config.get("mode") if self.config.get("mode") in MODE_KINDS else "appears"
+        self.mode = self.config.get("mode") if self.config.get("mode") in MODES else "appears"
         self.needle = self.config.get("text") or ""
+        self.kind = _alert_kind(self.mode, self.needle)
         words = [re.escape(word) for word in self.needle.split()]
         flags = 0 if self.config.get("case_sensitive") else re.IGNORECASE
         self.pattern = re.compile(r"\s+".join(words), flags) if words else None
@@ -197,7 +300,13 @@ class PageMonitor(BaseMonitor):
 
     def check(self) -> None:
         resp = self.http.get(self.url).raise_for_status()
-        page = parse_page(resp.text, resp.url or self.url)
+        final_url = resp.url or self.url
+        self._check_it_is_the_page(final_url)
+        page = parse_page(resp.text, final_url)
+        if _BOT_CHECK_TITLE_RE.match(page.title):
+            shown = truncate(page.title, 60)
+            raise MonitorError(f"{host_of(self.url)} showed a bot check (“{shown}”) instead of the page; "
+                               "skipped this check. Proxies or a longer delay can help.")
         if not page.lines and not self._empty_warned:
             self._empty_warned = True
             self.log("The page has no readable text. It may be built by JavaScript in the browser, "
@@ -206,6 +315,24 @@ class PageMonitor(BaseMonitor):
             self._check_changes(page)
         else:
             self._check_text(page)
+
+    def _check_it_is_the_page(self, final_url: str) -> None:
+        """During a drop, stores send visitors to a password page, a waiting room or a bot
+        check instead. Read as the page, those would flip what was found and send a false
+        alert, so the check fails instead (the engine retries) and nothing is recorded."""
+        where, usual = _where(final_url), self.state.get("landed_on")
+        if where != _where(self.url):
+            if where[1].endswith(_INTERSTITIAL_PATHS) or "queue-it" in where[0]:
+                raise MonitorError(f"{host_of(self.url)} sent a password, queue or bot-check page instead of the "
+                                   "page; skipped this check")
+            if usual is not None and where != usual:
+                raise MonitorError(f"The page redirected to {where[0]}{where[1] or '/'} instead of the usual "
+                                   "page; skipped this check")
+        if usual is None:
+            # The first check's landing page is the usual one, redirects included (to https,
+            # www., a canonical path, a country version of the store, ...).
+            self.state["landed_on"] = where
+            self.ctx.save_state()
 
     def _check_text(self, page: Page) -> None:
         match = self.pattern.search(page.text) if self.pattern else None
@@ -218,9 +345,12 @@ class PageMonitor(BaseMonitor):
         self.state["found"] = found
         self.ctx.save_state()
         if was_found is None:  # first check: remember, never alert
-            wanted = "appears" if self.mode == "appears" else "disappears"
-            now = "is on the page" if found else "is not on the page yet"
-            self.log(f"First check: {shown} {now}. You'll get an alert when it {wanted}.")
+            now = "is already on the page" if found else "is not on the page yet"
+            if self.mode == "appears":
+                when = "the next time it appears" if found else "when it appears"
+            else:
+                when = "when it disappears" if found else "if it shows up and then disappears"
+            self.log(f"First check: {shown} {now}. You'll get an alert {when}.")
             return
         if found != (self.mode == "appears"):
             # The opposite transition re-arms the alert; worth a line in the log only.
@@ -253,7 +383,7 @@ class PageMonitor(BaseMonitor):
         self.alert(alert)
 
     def _new_alert(self, page: Page, description: str) -> Alert:
-        return Alert(kind=MODE_KINDS[self.mode], title=truncate(page.title or host_of(self.url), 200),
+        return Alert(kind=self.kind, title=truncate(page.title or host_of(self.url), 200),
                      url=self.url, image=page.image, description=description)
 
     @staticmethod

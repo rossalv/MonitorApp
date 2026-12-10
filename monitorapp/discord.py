@@ -3,18 +3,25 @@ single background queue that respects Discord's rate limits."""
 
 from __future__ import annotations
 
+import heapq
+import itertools
 import json
-import queue
+import logging
 import re
 import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from http import HTTPStatus
 from typing import Callable
 
 from .monitors.base import Alert
-from .util import truncate
+from .util import now_ms, truncate
+
+_logger = logging.getLogger("monitorapp.discord")
 
 WEBHOOK_RE = re.compile(
     r"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/[\w-]+/?(?:\?.*)?$"
@@ -143,6 +150,11 @@ def post_webhook(url: str, payload: dict, timeout: float = 15) -> tuple[int, dic
 
 
 def _discord_error(status: int, body: str) -> str:
+    if status and not body.strip():
+        try:
+            return f"HTTP {status}: {HTTPStatus(status).phrase}"
+        except ValueError:
+            return f"HTTP {status}"
     try:
         data = json.loads(body)
         msg = data.get("message") or body
@@ -155,26 +167,92 @@ def _discord_error(status: int, body: str) -> str:
         return f"HTTP {status}: {body[:200]}" if status else body[:200]
 
 
+@dataclass
+class Delivery:
+    """One webhook message waiting to go out."""
+
+    url: str
+    payload: dict
+    label: str = ""                              # e.g. the task name, for log lines
+    meta: dict = field(default_factory=dict)     # JSON data handed back with each result
+    created: int = field(default_factory=now_ms)  # wall clock, so the retry window spans a restart
+    failures: int = 0                            # transient failures so far (sets the next delay)
+    rate_limited: int = 0                        # 429s in a row
+
+    def to_json(self) -> dict:
+        return {"url": self.url, "payload": self.payload, "label": self.label, "meta": self.meta,
+                "created": self.created}
+
+
 class DiscordNotifier:
-    """Single worker thread so bursts of alerts queue up instead of getting 429'd."""
+    """Posts webhook messages from one worker thread, in order and within Discord's
+    rate limits.
 
-    MAX_ATTEMPTS = 5
+    A transient failure (network error, HTTP 5xx, a 429 that keeps coming back)
+    parks the message and retries it later with growing delays, for up to
+    ``RETRY_FOR_S``; fresh messages keep going out meanwhile. Any other 4xx fails
+    at once: a deleted webhook or a rejected embed will not start working.
+    ``on_result(delivery, status, error)`` hears every outcome: ``"retrying"``,
+    ``"sent"`` or ``"failed"`` (the default just logs failures).
+    """
 
-    def __init__(self, log: Callable[[str, str], None], poster=post_webhook):
+    MAX_RATE_LIMITS = 5      # 429s in a row before a message counts as failing
+    RETRY_BASE_S = 2.0       # first retry delay, doubling each time...
+    RETRY_MAX_S = 600.0      # ...up to this
+    RETRY_FOR_S = 3600.0     # then give up: the alert is stale by now
+
+    def __init__(self, log: Callable[[str, str], None], poster=post_webhook,
+                 on_result: Callable[[Delivery, str, str], None] | None = None):
         self._log = log
         self._post = poster
-        self._q: queue.Queue = queue.Queue()
+        self._on_result = on_result or self._log_result
+        self._cond = threading.Condition()
+        self._fresh: deque[Delivery] = deque()
+        self._later: list[tuple[float, int, Delivery]] = []  # heap of (due, seq, delivery)
+        self._seq = itertools.count()
+        self._inflight: Delivery | None = None
+        self._deadline: float | None = None   # set by flush(): the app is quitting
+        self._unsent: list[Delivery] = []     # set aside while quitting, for the next start
+        self._closed = False
         self._buckets: dict[str, float] = {}  # webhook -> monotonic time it is usable again
-        self._thread = threading.Thread(target=self._run, name="discord-notifier", daemon=True)
-        self._thread.start()
         self.sent = 0
         self.failed = 0
+        self._thread = threading.Thread(target=self._run, name="discord-notifier", daemon=True)
+        self._thread.start()
 
-    def send(self, webhook_url: str, payload: dict, *, label: str = "") -> None:
-        self._q.put((webhook_url, payload, label))
+    def send(self, webhook_url: str, payload: dict, *, label: str = "", meta: dict | None = None,
+             created: int | None = None) -> None:
+        delivery = Delivery(webhook_url, payload, label, dict(meta or {}), created or now_ms())
+        with self._cond:
+            self._fresh.append(delivery)
+            self._cond.notify_all()
 
     def pending(self) -> int:
-        return self._q.qsize()
+        with self._cond:
+            return len(self._fresh) + len(self._later) + (self._inflight is not None)
+
+    def flush(self, timeout: float) -> list[dict]:
+        """For quitting: try to send everything still queued within ``timeout``
+        seconds, parked retries included. Returns what is still unsent (as JSON, to
+        save for the next start). Nothing more is sent after this."""
+        with self._cond:
+            self._deadline = time.monotonic() + timeout
+            parked = [d for _, _, d in sorted(self._later)]  # older than the fresh ones
+            self._later.clear()
+            self._fresh.extendleft(reversed(parked))
+            self._cond.notify_all()
+            while self._fresh or self._later or self._inflight is not None:
+                left = self._deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._cond.wait(left)
+            self._closed = True
+            unsent = ([self._inflight] if self._inflight is not None else []) + self._unsent \
+                + list(self._fresh) + [d for _, _, d in sorted(self._later)]
+            self._fresh.clear()
+            self._later.clear()
+            self._unsent = []
+        return [d.to_json() for d in unsent]
 
     def send_now(self, webhook_url: str, payload: dict) -> tuple[bool, str]:
         """Synchronous send (used by the "Test webhook" button)."""
@@ -190,41 +268,111 @@ class DiscordNotifier:
             return False, _discord_error(status, body)
         return False, "Rate limited by Discord, try again in a moment"
 
+    # -- worker ------------------------------------------------------------------------
     def _run(self) -> None:
         while True:
-            url, payload, label = self._q.get()
+            delivery = self._take()
             try:
-                self._deliver(url, payload, label)
+                self._deliver(delivery)
             except Exception as exc:  # never let the worker die
-                self.failed += 1
-                self._log("error", f"Discord: unexpected error: {exc}")
+                self._finish(delivery, "failed", f"Unexpected error: {type(exc).__name__}: {exc}")
+            finally:
+                with self._cond:
+                    self._inflight = None
+                    self._cond.notify_all()
 
-    def _deliver(self, url: str, payload: dict, label: str) -> None:
-        for attempt in range(1, self.MAX_ATTEMPTS + 1):
-            wait = self._buckets.get(url, 0) - time.monotonic()
-            if wait > 0:
-                time.sleep(min(wait, 30))
-            status, headers, body = self._post(url, payload)
-            if 200 <= status < 300:
-                self.sent += 1
-                if headers.get("x-ratelimit-remaining") == "0":
-                    self._buckets[url] = time.monotonic() + _float(headers.get("x-ratelimit-reset-after"), 1.0)
-                return
-            if status == 429:
-                retry = _retry_after_s(headers, body)
-                self._buckets[url] = time.monotonic() + retry
-                self._log("warning", f"Discord rate limit, retrying in {retry:.1f}s")
-                continue
-            if status == 0 or status >= 500:
-                if attempt < self.MAX_ATTEMPTS:
-                    time.sleep(min(30, 2 ** attempt))
-                    continue
-            self.failed += 1
-            what = f" for {label}" if label else ""
-            self._log("error", f"Discord webhook failed{what}: {_discord_error(status, body)}")
+    def _take(self) -> Delivery:
+        """The next message: a parked one that is due, else the oldest fresh one."""
+        with self._cond:
+            while True:
+                now = time.monotonic()
+                if self._closed:
+                    delivery = None
+                elif self._later and self._later[0][0] <= now:
+                    delivery = heapq.heappop(self._later)[2]
+                elif self._fresh:
+                    delivery = self._fresh.popleft()
+                else:
+                    delivery = None
+                if delivery is not None:
+                    self._inflight = delivery
+                    return delivery
+                self._cond.wait(self._later[0][0] - now if self._later and not self._closed else None)
+
+    def _park(self, delivery: Delivery, due: float) -> None:
+        with self._cond:
+            if self._deadline is not None and due >= self._deadline:
+                self._unsent.append(delivery)  # quitting: no time left, keep it for the next start
+            else:
+                heapq.heappush(self._later, (due, next(self._seq), delivery))
+            self._cond.notify_all()
+
+    def _deliver(self, d: Delivery) -> None:
+        now = time.monotonic()
+        free_at = self._buckets.get(d.url, 0)
+        if free_at > now:  # this webhook's rate limit is used up: wait without holding up others
+            self._park(d, free_at)
             return
-        self.failed += 1
-        self._log("error", f"Discord webhook gave up after {self.MAX_ATTEMPTS} attempts")
+        timeout = 15.0 if self._deadline is None else max(1.0, min(15.0, self._deadline - now))
+        status, headers, body = self._post(d.url, d.payload, timeout=timeout)
+        if 200 <= status < 300:
+            if headers.get("x-ratelimit-remaining") == "0":
+                self._buckets[d.url] = time.monotonic() + _float(headers.get("x-ratelimit-reset-after"), 1.0)
+            self._finish(d, "sent", "")
+            return
+        if status == 429:
+            retry = _retry_after_s(headers, body)
+            self._buckets[d.url] = time.monotonic() + retry
+            d.rate_limited += 1
+            if d.rate_limited < self.MAX_RATE_LIMITS:
+                self._log("warning", f"Discord rate limit, retrying in {retry:.1f}s")
+                self._park(d, self._buckets[d.url])
+                return
+            error = "Discord keeps rate-limiting this webhook"
+        elif status == 0:
+            error = f"Couldn't reach Discord ({body[:200]})" if body else "Couldn't reach Discord"
+        elif status >= 500:
+            error = _discord_error(status, body)
+        else:  # 4xx: retrying will not help
+            self._finish(d, "failed", _discord_error(status, body))
+            return
+        self._retry_later(d, error)
+
+    def _retry_later(self, d: Delivery, error: str) -> None:
+        if self._deadline is None and now_ms() - d.created >= self.RETRY_FOR_S * 1000:
+            self._finish(d, "failed", f"{error} (gave up after retrying for {_duration(self.RETRY_FOR_S)})")
+            return
+        delay = min(self.RETRY_MAX_S, self.RETRY_BASE_S * 2 ** d.failures)
+        d.failures += 1
+        d.rate_limited = 0
+        self._report(d, "retrying", error)
+        self._park(d, max(time.monotonic() + delay, self._buckets.get(d.url, 0)))
+
+    def _finish(self, d: Delivery, status: str, error: str) -> None:
+        if status == "sent":
+            self.sent += 1
+        else:
+            self.failed += 1
+        self._report(d, status, error)
+
+    def _report(self, d: Delivery, status: str, error: str) -> None:
+        try:
+            self._on_result(d, status, error)
+        except Exception:
+            _logger.exception("Discord result handler failed")
+
+    def _log_result(self, d: Delivery, status: str, error: str) -> None:
+        if status == "failed":
+            what = f" for {d.label}" if d.label else ""
+            self._log("error", f"Discord webhook failed{what}: {error}")
+
+
+def _duration(seconds: float) -> str:
+    if seconds >= 3600:
+        return f"{seconds / 3600:g} hour" + ("" if seconds == 3600 else "s")
+    if seconds >= 60:
+        return f"{seconds / 60:g} min"
+    return f"{seconds:g}s"
 
 
 def _float(value, default: float) -> float:

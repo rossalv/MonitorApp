@@ -2,7 +2,9 @@
 
 import { api } from '../api.js';
 import { alertKey, store } from '../store.js';
-import { confirmDialog, emptyState, h, pageHeader, relTime, replaceContent, setTip, toast, typeBadge, withBusy } from '../ui.js';
+import {
+  confirmDialog, debounce, emptyState, h, pageHeader, relTime, replaceContent, setTip, toast, typeBadge, withBusy,
+} from '../ui.js';
 import { fmtNumber, intToHex, safeColor, safeImageUrl, safeUrl } from '../format.js';
 import { icon } from '../icons.js';
 import { art } from '../art.js';
@@ -22,10 +24,10 @@ export function createActivityView({ isActive }) {
 
   const search = h('input', { type: 'search', class: 'input', placeholder: 'Search alerts', 'aria-label': 'Search alerts',
     dataset: { search: '' }, autocomplete: 'off', spellcheck: 'false' });
-  search.addEventListener('input', () => {
+  search.addEventListener('input', debounce(() => {
     filters.query = search.value.trim().toLowerCase();
     renderFeed();
-  });
+  }, 150));
   const kindChips = h('div', { class: 'chip-group', role: 'group', 'aria-label': 'Filter by alert type' });
   const typeSelect = h('select', { class: 'select select-sm', 'aria-label': 'Filter by store type' });
   typeSelect.addEventListener('change', () => {
@@ -97,10 +99,31 @@ export function createActivityView({ isActive }) {
     }
   }
 
+  // One card per alert, built once: filtering only picks which ones are in the feed.
+  const cards = new Map(); // alertKey -> card
+  const cardFor = (alert) => {
+    const key = alertKey(alert);
+    let card = cards.get(key);
+    if (!card) {
+      card = alertCard(alert);
+      cards.set(key, card);
+    }
+    return card;
+  };
+  const dropStaleCards = () => {
+    const keys = new Set(store.alerts.map(alertKey));
+    for (const [key, card] of cards) {
+      if (keys.has(key)) continue;
+      card.remove();
+      cards.delete(key);
+    }
+  };
+
   function renderFeed() {
-    const cards = store.alerts.filter(matches).map((a) => alertCard(a));
-    feed.replaceChildren(...cards);
-    updateCounts(cards.length);
+    dropStaleCards();
+    const shown = store.alerts.filter(matches).map(cardFor);
+    feed.replaceChildren(...shown);
+    updateCounts(shown.length);
   }
 
   function updateCounts(visible) {
@@ -115,24 +138,20 @@ export function createActivityView({ isActive }) {
 
   function onAlerts({ added }) {
     renderControls();
-    let visible = feed.childElementCount;
     for (const alert of [...added].reverse()) {
       if (!matches(alert)) continue;
-      const card = alertCard(alert);
+      const card = cardFor(alert);
       card.classList.add('is-new');
       feed.prepend(card);
-      visible += 1;
     }
-    // Keep the DOM in step with the store's cap.
-    const keys = new Set(store.alerts.map(alertKey));
-    for (const card of [...feed.children]) {
-      if (!keys.has(card.dataset.key)) {
-        card.remove();
-        visible -= 1;
-      }
-    }
-    updateCounts(visible);
+    dropStaleCards(); // keep the DOM in step with the store's cap
+    updateCounts(feed.childElementCount);
     if (isActive()) store.markAlertsSeen();
+  }
+
+  function onAlertUpdated({ alert }) {
+    const card = cards.get(alertKey(alert));
+    if (card) setDelivery(card.deliveryEl, alert);
   }
 
   async function clearAll() {
@@ -157,8 +176,14 @@ export function createActivityView({ isActive }) {
     renderControls(true);
     renderFeed();
   };
-  store.on('reset', rerender);
+  // The slide-in plays once; a card put back by a filter change must not replay it.
+  feed.addEventListener('animationend', (event) => event.target.classList?.remove('is-new'));
+  store.on('reset', () => {
+    cards.clear(); // fresh alerts from the server (delivery states may have changed meanwhile)
+    rerender();
+  });
   store.on('alerts', onAlerts);
+  store.on('alert-updated', onAlertUpdated);
   store.on('alerts-cleared', rerender);
   rerender();
 
@@ -235,12 +260,14 @@ function alertCard(alert) {
     class: 'link-chip', href: l.href, target: '_blank', rel: 'noopener noreferrer',
   }, h('span', null, l.label || 'Link'), icon('external-link', { size: 11 })));
 
-  return h('article', { class: ['alert-card', `kind-${kind}`], dataset: { key: alertKey(alert) },
+  const delivery = h('span', { class: 'delivery-badge' });
+  setDelivery(delivery, alert);
+  const card = h('article', { class: ['alert-card', `kind-${kind}`], dataset: { key: alertKey(alert) },
     style: customColor ? { '--k': customColor } : null },
   thumb,
   h('div', { class: 'alert-main' },
     h('div', { class: 'alert-top' },
-      h('span', { class: 'kind-badge' }, alert.kind_label || KINDS[alert.kind] || alert.kind),
+      h('span', { class: 'alert-badges' }, h('span', { class: 'kind-badge' }, alert.kind_label || KINDS[alert.kind] || alert.kind), delivery),
       alert.price ? h('span', { class: 'alert-price' }, alert.price) : null),
     title,
     meta,
@@ -248,6 +275,25 @@ function alertCard(alert) {
     chips.length ? h('div', { class: 'alert-fields' }, chips) : null,
     blocks,
     links.length ? h('div', { class: 'alert-links' }, links) : null));
+  card.deliveryEl = delivery;
+  return card;
+}
+
+/** Only trouble is shown: an alert Discord hasn't taken yet, or never took. */
+const DELIVERY = {
+  retrying: { label: 'Retrying Discord', icon: 'clock', tip: (err) => `Discord hasn’t taken this alert yet${err ? ` (${err})` : ''}. MonitorApp keeps trying.` },
+  failed: { label: 'Not sent to Discord', icon: 'alert-circle', tip: (err) => `Discord didn’t take this alert${err ? `: ${err}` : ''}` },
+};
+
+function setDelivery(el, alert) {
+  const state = DELIVERY[alert.discord] ? alert.discord : '';
+  if (el.dataset.state === state && el.dataset.error === (alert.discord_error || '')) return;
+  el.dataset.state = state;
+  el.dataset.error = alert.discord_error || '';
+  el.hidden = !state;
+  el.className = state ? `delivery-badge is-${state}` : 'delivery-badge';
+  el.replaceChildren(...(state ? [icon(DELIVERY[state].icon, { size: 12 }), DELIVERY[state].label] : []));
+  setTip(el, state ? DELIVERY[state].tip(alert.discord_error) : '');
 }
 
 // --- Discord markdown in alert fields ----------------------------------------------------------
