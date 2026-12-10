@@ -1,0 +1,269 @@
+/* Design tokens, reset and base typography. Themes switch on :root[data-theme]. */
+
+:root {
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, "SFMono-Regular", Menlo, monospace;
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+
+  --sidebar-w: 232px;
+  --rail-w: 68px;
+  --page-pad: 36px;
+
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --ease-out: cubic-bezier(.16, 1, .3, 1);
+  --t-fast: 150ms;
+  --t: 200ms;
+
+  --accent: #6d5efc;
+  --accent-hover: #5e4ff2;
+  --on-accent: #ffffff;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0d12;
+  --sidebar-bg: #0d1016;
+  --surface: #12151c;
+  --raised: #191d26;
+  --hover: #1a1f2a;
+  --input-bg: #0e1117;
+  --border: #232836;
+  --border-subtle: #1b1f2a;
+  --border-strong: #2e3445;
+  --text: #e6e8ee;
+  --text-2: #c0c5d2;
+  --muted: #8b93a7;
+  --faint: #636b80;
+
+  --accent-text: #a89fff;
+  --accent-soft: rgba(109, 94, 252, .16);
+  --accent-softer: rgba(109, 94, 252, .09);
+  --accent-ring: rgba(124, 111, 253, .5);
+
+  --green: #22c55e;
+  --green-text: #4ade80;
+  --green-soft: rgba(34, 197, 94, .13);
+  --amber: #f59e0b;
+  --amber-text: #fbbf24;
+  --amber-soft: rgba(245, 158, 11, .13);
+  --red: #ef4444;
+  --red-text: #f87171;
+  --red-soft: rgba(239, 68, 68, .13);
+  --blue: #3b82f6;
+  --blue-text: #60a5fa;
+  --blue-soft: rgba(59, 130, 246, .14);
+  --purple: #a855f7;
+  --purple-text: #c084fc;
+  --purple-soft: rgba(168, 85, 247, .14);
+  --orange: #f97316;
+  --orange-text: #fb923c;
+  --orange-soft: rgba(249, 115, 22, .14);
+  --yellow: #eab308;
+  --yellow-text: #facc15;
+  --yellow-soft: rgba(234, 179, 8, .13);
+  --slate: #64748b;
+  --slate-text: #94a3b8;
+  --slate-soft: rgba(148, 163, 184, .12);
+
+  --shadow-xs: none;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .25);
+  --shadow: 0 1px 2px rgba(0, 0, 0, .3);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, .55), 0 0 0 1px rgba(255, 255, 255, .03);
+  --backdrop: rgba(3, 4, 8, .62);
+  --scrim: rgba(3, 4, 8, .45);
+  --scrollbar: #2a3040;
+  --scrollbar-hover: #3a4259;
+  --console-bg: #0d1016;
+  --tooltip-bg: #e6e8ee;
+  --tooltip-text: #0b0d12;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b93a7' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9.5 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --sidebar-bg: #ffffff;
+  --surface: #ffffff;
+  --raised: #eef0f4;
+  --hover: #f3f4f7;
+  --input-bg: #ffffff;
+  --border: #e3e6ec;
+  --border-subtle: #eceef2;
+  --border-strong: #d4d8e0;
+  --text: #111318;
+  --text-2: #353b47;
+  --muted: #5d6474;
+  --faint: #8a91a1;
+
+  --accent-text: #5242e6;
+  --accent-soft: rgba(109, 94, 252, .11);
+  --accent-softer: rgba(109, 94, 252, .06);
+  --accent-ring: rgba(109, 94, 252, .38);
+
+  --green: #16a34a;
+  --green-text: #15803d;
+  --green-soft: rgba(22, 163, 74, .1);
+  --amber: #d97706;
+  --amber-text: #b45309;
+  --amber-soft: rgba(217, 119, 6, .11);
+  --red: #dc2626;
+  --red-text: #c81e1e;
+  --red-soft: rgba(220, 38, 38, .09);
+  --blue: #2563eb;
+  --blue-text: #1d4ed8;
+  --blue-soft: rgba(37, 99, 235, .09);
+  --purple: #9333ea;
+  --purple-text: #7e22ce;
+  --purple-soft: rgba(147, 51, 234, .09);
+  --orange: #ea580c;
+  --orange-text: #c2410c;
+  --orange-soft: rgba(234, 88, 12, .1);
+  --yellow: #ca8a04;
+  --yellow-text: #a16207;
+  --yellow-soft: rgba(202, 138, 4, .12);
+  --slate: #64748b;
+  --slate-text: #475569;
+  --slate-soft: rgba(100, 116, 139, .1);
+
+  --shadow-xs: 0 1px 1px rgba(16, 24, 40, .04);
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, .06);
+  --shadow: 0 1px 3px rgba(16, 24, 40, .07), 0 1px 2px rgba(16, 24, 40, .04);
+  --shadow-lg: 0 24px 60px rgba(16, 24, 40, .18), 0 2px 6px rgba(16, 24, 40, .06);
+  --backdrop: rgba(17, 19, 24, .32);
+  --scrim: rgba(17, 19, 24, .18);
+  --scrollbar: #cfd4dd;
+  --scrollbar-hover: #b3bac7;
+  --console-bg: #fbfbfc;
+  --tooltip-bg: #111318;
+  --tooltip-text: #f6f7f9;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235d6474' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9.5 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+/* --- reset ------------------------------------------------------------------------ */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 13.5px/1.5 var(--font-sans);
+  font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+
+h1, h2, h3, h4, p, dl, dd, figure { margin: 0; }
+h1, h2, h3, h4 { font-weight: 600; letter-spacing: -.01em; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: var(--accent-text); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 2px; }
+img, svg { display: block; }
+code, kbd, .mono { font-family: var(--font-mono); }
+code {
+  font-size: .92em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+}
+strong { font-weight: 600; color: var(--text); }
+[hidden] { display: none !important; }
+::selection { background: var(--accent-soft); }
+
+/* --- focus ------------------------------------------------------------------------- */
+
+:focus { outline: none; }
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+/* --- scrollbars ---------------------------------------------------------------------- */
+
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-hover); }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* --- utilities ---------------------------------------------------------------------- */
+
+.num { font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.muted-2 { color: var(--text-2); }
+.muted-3 { color: var(--faint); }
+.visually-hidden {
+  position: absolute !important;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; border: 0;
+}
+
+/* Theme switches swap every color at once rather than animating each element. */
+.theme-switching *, .theme-switching *::before, .theme-switching *::after { transition: none !important; }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes rise-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes slide-down {
+  from { opacity: 0; transform: translateY(-10px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent); }
+  70% { box-shadow: 0 0 0 5px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+@keyframes indeterminate {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* --- boot / stopped screens ------------------------------------------------------------ */
+
+.boot-screen, .stopped-screen {
+  grid-column: 1 / -1;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  color: var(--muted);
+  text-align: center;
+  animation: fade-in .3s var(--ease);
+}
+.boot-screen .logo-mark { animation: pulse-soft 1.6s ease-in-out infinite; border-radius: 12px; }
+@keyframes pulse-soft { 50% { opacity: .55; } }
+.stopped-screen { gap: 10px; }
+.stopped-screen h1 { margin-top: 10px; font-size: 22px; color: var(--text); }
+.stopped-screen p { font-size: 14px; }
+.noscript { padding: 40px; text-align: center; color: var(--muted); }
