@@ -1,0 +1,782 @@
+"""Task engine: owns tasks, proxy lists and settings, and runs each task's
+monitor on its own thread with backoff, proxy rotation and Discord delivery."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import copy
+import logging
+import random
+import threading
+import time
+import traceback
+from typing import Any
+
+from .discord import DiscordNotifier, build_payload, is_discord_webhook
+from .events import EventBus
+from .http import IMPERSONATE_CHOICES, HttpClient, HttpError, NetworkError, RateLimited, HAVE_CURL_CFFI
+from .monitors import Alert, BaseMonitor, MonitorContext, MonitorError, StopRequested, load_plugins
+from .proxies import ProxyRotator, parse_proxy, parse_proxy_list
+from .storage import DEFAULT_SETTINGS, Storage
+from .util import clamp, new_id, now_ms, truncate
+
+log = logging.getLogger("monitorapp.engine")
+
+MAX_DELAY_MS = 3_600_000
+STATE_SAVE_EVERY_S = 5.0
+
+
+class ApiError(Exception):
+    """A user-facing error: shown in the UI as-is."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _backoff(failures: int, delay_s: float) -> float:
+    base = max(delay_s, 2.0)
+    return min(120.0, base * (2 ** max(0, failures - 1)))
+
+
+class TaskRunner(threading.Thread):
+    def __init__(self, engine: "Engine", task: dict, prev: "TaskRunner | None" = None):
+        super().__init__(name=f"task-{task['id']}", daemon=True)
+        self.engine = engine
+        self.task = copy.deepcopy(task)
+        self.task_id = task["id"]
+        self.prev = prev
+        self.stop_event = threading.Event()
+        self.discard_state = False
+        self._dirty = False
+        self._last_save = 0.0
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    # -- callbacks handed to the monitor -----------------------------------------
+    def _log(self, level: str, msg: str) -> None:
+        self.engine._task_log(self.task_id, level, msg)
+
+    def _mark_dirty(self) -> None:
+        self._dirty = True
+
+    def _save_state(self, state: dict, force: bool = False) -> None:
+        if self.discard_state or not (self._dirty or force):
+            return
+        if not force and time.monotonic() - self._last_save < STATE_SAVE_EVERY_S:
+            return
+        try:
+            self.engine.storage.save_state(self.task_id, state)
+            self._dirty = False
+            self._last_save = time.monotonic()
+        except Exception as exc:
+            self._log("warning", f"Could not save monitor state: {exc}")
+
+    # -- main loop -------------------------------------------------------------------
+    def run(self) -> None:  # noqa: C901 - the loop is clearer in one place
+        eng = self.engine
+        if self.prev is not None and self.prev.is_alive():
+            self.prev.join(timeout=60)
+        self.prev = None
+        if self.stop_event.is_set():
+            eng._set_runtime(self.task_id, status="idle", runner=self)
+            return
+
+        task = self.task
+        cls = eng.monitors.get(task["type"])
+        if cls is None:
+            eng._set_runtime(self.task_id, status="error", last_error=f"Unknown store type '{task['type']}'",
+                             runner=self)
+            self._log("error", f"Unknown store type '{task['type']}': is its plugin file missing?")
+            return
+
+        settings = eng.get_settings()
+        proxy_lines = eng._proxy_lines(task.get("proxy_list_id"))
+        rotator = ProxyRotator(proxy_lines)
+        http = HttpClient(rotator=rotator, prefer=settings["http_client"], impersonate=settings["impersonate"],
+                          timeout=float(settings["request_timeout_s"]), log=self._log)
+        state = eng.storage.load_state(self.task_id)
+        ctx = MonitorContext(
+            task_id=self.task_id, task_name=task["name"], config=task["config"], state=state, http=http,
+            stop_event=self.stop_event, _log=self._log, _alert=lambda a: eng._on_alert(self, a),
+            _mark_dirty=self._mark_dirty,
+            _set_status=lambda text: eng._set_runtime(self.task_id, status_text=truncate(str(text), 120),
+                                                      runner=self),
+        )
+        delay_s = task["delay_ms"] / 1000.0
+        via = f"{len(rotator)} proxies" if rotator else "no proxies"
+        eng._set_runtime(self.task_id, status="starting", started_at=now_ms(), runner=self)
+        self._log("info", f"Starting · {http.backend} · {via} · every {delay_s:g}s")
+
+        monitor: BaseMonitor | None = None
+        setup_done = False
+        failures = 0
+        last_err = ""
+        try:
+            monitor = cls(ctx)
+            while not self.stop_event.is_set():
+                t0 = time.monotonic()
+                wait = delay_s
+                try:
+                    # setup() runs inside the retry loop so a store hiccup at start
+                    # (e.g. a timeout) backs off and retries instead of killing the task.
+                    if not setup_done:
+                        monitor.setup()
+                        setup_done = True
+                    monitor.check()
+                    if failures:
+                        self._log("info", f"Recovered after {failures} failed check(s)")
+                    failures, last_err = 0, ""
+                    eng._set_runtime(self.task_id, status="running", last_check=now_ms(),
+                                     latency_ms=int((time.monotonic() - t0) * 1000), inc_checks=True,
+                                     runner=self)
+                except StopRequested:
+                    break
+                except (RateLimited, HttpError, NetworkError, MonitorError) as exc:
+                    failures += 1
+                    level = "warning" if failures < 3 else "error"
+                    if isinstance(exc, RateLimited):
+                        if len(rotator) > 1:
+                            wait = max(delay_s, 1.0)
+                            msg = f"{exc} · rotating proxy"
+                        else:
+                            wait = max(exc.retry_after or 0, _backoff(failures, delay_s),
+                                       30.0 if failures == 1 else 0)
+                            msg = f"{exc} · waiting {wait:.0f}s"
+                    else:
+                        wait = _backoff(failures, delay_s) if len(rotator) <= 1 else max(delay_s, 1.0)
+                        msg = f"{exc} · retrying in {wait:.0f}s"
+                    self._report_failure(exc, msg, level, failures, last_err)
+                    last_err = str(exc)
+                except Exception as exc:  # a bug in a monitor: keep going, but say so
+                    failures += 1
+                    wait = _backoff(failures, delay_s)
+                    tb = traceback.extract_tb(exc.__traceback__)
+                    where = f" ({tb[-1].name}:{tb[-1].lineno})" if tb else ""
+                    log.exception("Task %s check failed", self.task_id)
+                    self._report_failure(exc, f"{type(exc).__name__}: {exc}{where} · retrying in {wait:.0f}s",
+                                         "error", failures, last_err)
+                    last_err = str(exc)
+                self._save_state(state)
+                if self.stop_event.wait(wait * random.uniform(0.9, 1.1)):
+                    break
+        except StopRequested:
+            pass
+        except Exception as exc:
+            log.exception("Task %s could not start", self.task_id)
+            self._log("error", f"Could not start: {type(exc).__name__}: {exc}")
+            eng._set_runtime(self.task_id, status="error", last_error=str(exc), runner=self)
+            self.stop_event.set()
+            eng._task_crashed(self)
+        finally:
+            if monitor is not None and setup_done:
+                try:
+                    monitor.teardown()
+                except Exception:
+                    log.exception("teardown failed")
+            self._save_state(state, force=True)
+            http.close()
+            eng._runner_finished(self)
+
+    def _report_failure(self, exc: Exception, msg: str, level: str, failures: int, last_err: str) -> None:
+        eng = self.engine
+        status = "error" if failures >= 3 else None
+        eng._set_runtime(self.task_id, last_error=str(exc), last_error_at=now_ms(), inc_errors=True,
+                         runner=self, **({"status": status} if status else {}))
+        # Do not flood the log with the same error every few seconds.
+        if str(exc) != last_err or failures in (1, 3) or failures % 10 == 0:
+            self._log(level, msg)
+
+
+class Engine:
+    def __init__(self, storage: Storage, bus: EventBus | None = None):
+        self.storage = storage
+        self.bus = bus or EventBus()
+        self.monitors = load_plugins()
+        self._lock = threading.RLock()
+        self.settings = storage.load_settings()
+        raw_tasks = storage.load("tasks", [])
+        self.tasks: dict[str, dict] = {}
+        for t in raw_tasks if isinstance(raw_tasks, list) else []:
+            if isinstance(t, dict) and t.get("id") and t.get("type"):
+                t.setdefault("config", {})
+                t.setdefault("delay_ms", 5000)
+                t.setdefault("proxy_list_id", None)
+                t.setdefault("webhook_url", "")
+                t.setdefault("running", False)
+                t.setdefault("name", t["type"])
+                t.setdefault("created_at", now_ms())
+                self.tasks[t["id"]] = t
+        raw_proxies = storage.load("proxies", [])
+        self.proxy_lists: dict[str, dict] = {
+            p["id"]: p for p in (raw_proxies if isinstance(raw_proxies, list) else [])
+            if isinstance(p, dict) and p.get("id")
+        }
+        saved_alerts = storage.load("alerts", [])
+        for alert in (saved_alerts if isinstance(saved_alerts, list) else [])[-(self.bus.alerts.maxlen or 300):]:
+            if isinstance(alert, dict):
+                self.bus.alerts.append(alert)
+        self.runtime: dict[str, dict] = {tid: self._fresh_runtime() for tid in self.tasks}
+        self.runners: dict[str, TaskRunner] = {}
+        self.notifier = DiscordNotifier(log=lambda level, msg: self.bus.log(level, msg))
+        self._dirty_tasks: set[str] = set()
+        self._alerts_dirty = False
+        self._warned_no_webhook: set[str] = set()
+        self._closing = False
+        self._ticker = threading.Thread(target=self._tick, name="engine-ticker", daemon=True)
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        self._ticker.start()
+        backend = "curl_cffi" if HAVE_CURL_CFFI and self.settings["http_client"] != "urllib" else "urllib"
+        self.bus.log("info", f"MonitorApp ready · {len(self.monitors)} store types · HTTP: {backend}")
+        if not HAVE_CURL_CFFI:
+            self.bus.log("warning", "curl_cffi is not installed. Stores like Shopify block plain Python much "
+                                    "more often. Install it: py -m pip install curl_cffi")
+        if self.settings.get("resume_on_launch"):
+            resumed = [tid for tid, t in self.tasks.items() if t.get("running")]
+            for tid in resumed:
+                self._spawn(tid)
+            if resumed:
+                self.bus.log("info", f"Resumed {len(resumed)} task(s) from last session")
+        else:
+            for t in self.tasks.values():
+                t["running"] = False
+            self._save_tasks()
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        self._closing = True
+        with self._lock:
+            runners = list(self.runners.values())
+        for r in runners:
+            r.stop()
+        deadline = time.monotonic() + timeout
+        for r in runners:
+            r.join(max(0.1, deadline - time.monotonic()))
+        self._flush(force=True)
+
+    def _tick(self) -> None:
+        last_alert_save = 0.0
+        while True:
+            time.sleep(0.5)
+            try:
+                self._flush()
+                if self._alerts_dirty and time.monotonic() - last_alert_save > 3:
+                    self._save_alerts()
+                    last_alert_save = time.monotonic()
+            except Exception:
+                log.exception("ticker failed")
+
+    def _flush(self, force: bool = False) -> None:
+        with self._lock:
+            dirty, self._dirty_tasks = self._dirty_tasks, set()
+            views = [self._view(tid) for tid in dirty if tid in self.tasks]
+        if views:
+            self.bus.publish("tasks", views)
+        if force and self._alerts_dirty:
+            self._save_alerts()
+
+    def _save_alerts(self) -> None:
+        self._alerts_dirty = False
+        self.storage.save("alerts", list(self.bus.alerts))
+
+    # ------------------------------------------------------------------ settings
+    def get_settings(self) -> dict:
+        with self._lock:
+            return dict(self.settings)
+
+    def update_settings(self, patch: dict) -> dict:
+        if not isinstance(patch, dict):
+            raise ApiError("Expected a JSON object")
+        with self._lock:
+            new = dict(self.settings)
+            for key, value in patch.items():
+                if key not in DEFAULT_SETTINGS:
+                    continue
+                default = DEFAULT_SETTINGS[key]
+                if isinstance(default, bool):
+                    new[key] = bool(value)
+                elif key == "default_delay_ms":
+                    new[key] = int(clamp(value, 250, MAX_DELAY_MS, default))
+                elif key == "request_timeout_s":
+                    new[key] = int(clamp(value, 3, 120, default))
+                elif key == "http_client":
+                    new[key] = value if value in ("auto", "curl_cffi", "urllib") else default
+                elif key == "impersonate":
+                    new[key] = value if value in IMPERSONATE_CHOICES else default
+                elif key == "theme":
+                    new[key] = value if value in ("system", "dark", "light") else default
+                else:
+                    new[key] = str(value or "").strip()
+            if new["webhook_url"] and not new["webhook_url"].startswith(("http://", "https://")):
+                raise ApiError("The webhook URL should start with https://discord.com/api/webhooks/")
+            changed_http = any(new[k] != self.settings[k] for k in ("http_client", "impersonate",
+                                                                     "request_timeout_s"))
+            self.settings = new
+            self.storage.save("settings", new)
+        if changed_http:
+            self._restart_running(lambda t: True, reason="HTTP settings changed")
+        self.bus.publish("settings", self.get_settings())
+        return self.get_settings()
+
+    # ------------------------------------------------------------------ meta
+    def meta(self) -> dict:
+        types = sorted((cls.meta() for cls in self.monitors.values()), key=lambda m: (m["order"], m["name"]))
+        return {
+            "monitor_types": types,
+            "http_backends": {"curl_cffi": HAVE_CURL_CFFI, "urllib": True},
+            "impersonate_choices": list(IMPERSONATE_CHOICES),
+        }
+
+    # ------------------------------------------------------------------ tasks
+    @staticmethod
+    def _fresh_runtime() -> dict:
+        return {"status": "idle", "status_text": "", "checks": 0, "alerts": 0, "errors": 0,
+                "last_check": None, "last_error": "", "last_error_at": None, "latency_ms": None,
+                "started_at": None}
+
+    def _view(self, tid: str) -> dict:
+        t = self.tasks[tid]
+        rt = self.runtime.setdefault(tid, self._fresh_runtime())
+        cls = self.monitors.get(t["type"])
+        plist = self.proxy_lists.get(t.get("proxy_list_id") or "")
+        return {
+            "id": tid,
+            "type": t["type"],
+            "type_name": cls.name if cls else t["type"],
+            "color": cls.color if cls else "#888888",
+            "icon": cls.icon if cls else "store",
+            "name": t["name"],
+            "target": cls.target_label(t["config"]) if cls else "",
+            "config": t["config"],
+            "delay_ms": t["delay_ms"],
+            "proxy_list_id": t.get("proxy_list_id"),
+            "proxy_list_name": plist["name"] if plist else "",
+            "proxy_count": len(plist["proxies"]) if plist else 0,
+            "webhook_url": t.get("webhook_url", ""),
+            "running": bool(t.get("running")),
+            "created_at": t.get("created_at"),
+            **rt,
+        }
+
+    def list_tasks(self) -> list[dict]:
+        with self._lock:
+            return [self._view(tid) for tid in self.tasks]
+
+    def get_task(self, tid: str) -> dict:
+        with self._lock:
+            if tid not in self.tasks:
+                raise ApiError("Task not found", 404)
+            return self._view(tid)
+
+    def _clean_task_input(self, payload: dict, existing: dict | None = None) -> dict:
+        if not isinstance(payload, dict):
+            raise ApiError("Expected a JSON object")
+        ttype = existing["type"] if existing else payload.get("type")
+        cls = self.monitors.get(ttype or "")
+        if cls is None:
+            raise ApiError(f"Unknown store type '{ttype}'")
+        raw_config = payload.get("config", existing["config"] if existing else {})
+        if not isinstance(raw_config, dict):
+            raise ApiError("config must be an object")
+        try:
+            config = cls.validate(raw_config)
+        except ValueError as exc:
+            raise ApiError(str(exc)) from None
+        delay_default = existing["delay_ms"] if existing else cls.default_delay_ms
+        delay = int(clamp(payload.get("delay_ms", delay_default), cls.min_delay_ms, MAX_DELAY_MS, delay_default))
+        proxy_list_id = payload.get("proxy_list_id", existing.get("proxy_list_id") if existing else None) or None
+        if proxy_list_id and proxy_list_id not in self.proxy_lists:
+            raise ApiError("That proxy list no longer exists")
+        if not cls.supports_proxies:
+            proxy_list_id = None
+        webhook = str(payload.get("webhook_url", existing.get("webhook_url", "") if existing else "") or "").strip()
+        if webhook and not webhook.startswith(("http://", "https://")):
+            raise ApiError("The task's webhook URL should start with https://discord.com/api/webhooks/")
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            name = existing["name"] if existing and "name" not in payload else cls.default_task_name(config)
+        return {"type": cls.type_id, "name": truncate(name, 80), "config": config, "delay_ms": delay,
+                "proxy_list_id": proxy_list_id, "webhook_url": webhook}
+
+    def create_tasks(self, payload: dict) -> list[dict]:
+        """Create one task, or several when a multi-line field (e.g. a list of store
+        URLs, one per line) is filled in. ``start: true`` starts them right away."""
+        if not isinstance(payload, dict):
+            raise ApiError("Expected a JSON object")
+        cls = self.monitors.get(payload.get("type") or "")
+        if cls is None:
+            raise ApiError(f"Unknown store type '{payload.get('type')}'")
+        config = payload.get("config") or {}
+        if not isinstance(config, dict):
+            raise ApiError("config must be an object")
+        variants = [config]
+        for f in cls.fields:
+            if f.multi and isinstance(config.get(f.key), str):
+                lines = [ln.strip() for ln in config[f.key].splitlines() if ln.strip()]
+                if len(lines) > 1:
+                    if len(lines) > 200:
+                        raise ApiError("That's more than 200 lines: add them in smaller batches")
+                    variants = [{**config, f.key: ln} for ln in lines]
+                break
+        cleaned = []
+        for i, cfg in enumerate(variants):
+            p = {**payload, "config": cfg}
+            if len(variants) > 1:
+                p["name"] = ""  # each gets its own name from its target
+            try:
+                cleaned.append(self._clean_task_input(p))
+            except ApiError as exc:
+                prefix = f"Line {i + 1}: " if len(variants) > 1 else ""
+                raise ApiError(prefix + str(exc)) from None
+        created = []
+        with self._lock:
+            for c in cleaned:
+                tid = new_id("t")
+                self.tasks[tid] = {"id": tid, **c, "running": False, "created_at": now_ms()}
+                self.runtime[tid] = self._fresh_runtime()
+                created.append(tid)
+            self._save_tasks()
+        for tid in created:
+            self.bus.log("info", f"Added task “{self.tasks[tid]['name']}”", task_id=tid,
+                         task_name=self.tasks[tid]["name"])
+        if payload.get("start"):
+            for tid in created:
+                self.start_task(tid)
+        with self._lock:
+            views = [self._view(tid) for tid in created]
+        self.bus.publish("tasks", views)
+        return views
+
+    def update_task(self, tid: str, payload: dict) -> dict:
+        with self._lock:
+            existing = self.tasks.get(tid)
+            if existing is None:
+                raise ApiError("Task not found", 404)
+            cleaned = self._clean_task_input(payload, existing)
+            config_changed = cleaned["config"] != existing["config"]
+            runtime_changed = config_changed or any(
+                cleaned[k] != existing.get(k) for k in ("delay_ms", "proxy_list_id", "webhook_url", "name"))
+            existing.update(cleaned)
+            self._save_tasks()
+            was_running = existing.get("running")
+            old = self.runners.get(tid)
+            if config_changed:
+                if old is not None:
+                    old.discard_state = True
+                    old.stop()
+                self.storage.delete_state(tid)
+                rt = self.runtime[tid]
+                rt.update(checks=0, alerts=0, errors=0, last_error="", status_text="")
+        if was_running and runtime_changed:
+            self._spawn(tid, restart=True)
+        self._mark(tid)
+        return self.get_task(tid)
+
+    def delete_tasks(self, ids: list[str]) -> None:
+        with self._lock:
+            for tid in ids:
+                if tid not in self.tasks:
+                    continue
+                runner = self.runners.pop(tid, None)
+                if runner is not None:
+                    runner.discard_state = True
+                    runner.stop()
+                del self.tasks[tid]
+                self.runtime.pop(tid, None)
+                self._dirty_tasks.discard(tid)
+                self.storage.delete_state(tid)
+            self._save_tasks()
+        self.bus.publish("tasks_removed", list(ids))
+
+    def duplicate_task(self, tid: str) -> dict:
+        with self._lock:
+            t = self.tasks.get(tid)
+            if t is None:
+                raise ApiError("Task not found", 404)
+            new_tid = new_id("t")
+            clone = copy.deepcopy(t)
+            clone.update(id=new_tid, name=truncate(f"{t['name']} (copy)", 80), running=False,
+                         created_at=now_ms())
+            # Insert right after the original so it shows up next to it.
+            items = list(self.tasks.items())
+            idx = [k for k, _ in items].index(tid) + 1
+            items.insert(idx, (new_tid, clone))
+            self.tasks = dict(items)
+            self.runtime[new_tid] = self._fresh_runtime()
+            self._save_tasks()
+            view = self._view(new_tid)
+        self.bus.publish("tasks_reordered", list(self.tasks))
+        self.bus.publish("tasks", [view])
+        return view
+
+    def start_task(self, tid: str) -> None:
+        with self._lock:
+            t = self.tasks.get(tid)
+            if t is None:
+                raise ApiError("Task not found", 404)
+            runner = self.runners.get(tid)
+            if t.get("running") and runner is not None and runner.is_alive() and not runner.stop_event.is_set():
+                return
+            t["running"] = True
+            self._save_tasks()
+        self._spawn(tid)
+
+    def stop_task(self, tid: str) -> None:
+        with self._lock:
+            t = self.tasks.get(tid)
+            if t is None:
+                raise ApiError("Task not found", 404)
+            t["running"] = False
+            self._save_tasks()
+            runner = self.runners.get(tid)
+            if runner is not None and runner.is_alive():
+                runner.stop()
+                self.runtime[tid]["status"] = "stopping"
+            else:
+                self.runtime[tid]["status"] = "idle"
+            self._mark(tid)
+
+    def bulk(self, action: str, ids: list[str] | None) -> dict:
+        with self._lock:
+            targets = list(self.tasks) if not ids else [i for i in ids if i in self.tasks]
+        if action == "start":
+            for tid in targets:
+                self.start_task(tid)
+        elif action == "stop":
+            for tid in targets:
+                self.stop_task(tid)
+        elif action == "delete":
+            self.delete_tasks(targets)
+        else:
+            raise ApiError(f"Unknown action '{action}'")
+        return {"ok": True, "count": len(targets)}
+
+    def _spawn(self, tid: str, restart: bool = False) -> None:
+        with self._lock:
+            if self._closing or tid not in self.tasks:
+                return
+            t = self.tasks[tid]
+            t["running"] = True
+            prev = self.runners.get(tid)
+            if prev is not None and prev.is_alive():
+                if not restart and not prev.stop_event.is_set():
+                    return
+                prev.stop()
+            else:
+                prev = None
+            runner = TaskRunner(self, t, prev=prev)
+            self.runners[tid] = runner
+            rt = self.runtime[tid]
+            rt.update(status="starting", last_error="")
+            self._mark(tid)
+        runner.start()
+
+    def _restart_running(self, predicate, reason: str) -> None:
+        with self._lock:
+            ids = [tid for tid, t in self.tasks.items() if t.get("running") and predicate(t)]
+        for tid in ids:
+            self._spawn(tid, restart=True)
+        if ids:
+            self.bus.log("info", f"Restarted {len(ids)} running task(s): {reason}")
+
+    def _save_tasks(self) -> None:
+        self.storage.save("tasks", list(self.tasks.values()))
+
+    # ------------------------------------------------------------------ runner callbacks
+    def _mark(self, tid: str) -> None:
+        with self._lock:
+            self._dirty_tasks.add(tid)
+
+    def _is_current(self, runner: TaskRunner) -> bool:
+        return self.runners.get(runner.task_id) is runner
+
+    def _set_runtime(self, tid: str, *, runner: TaskRunner | None = None, inc_checks: bool = False,
+                     inc_errors: bool = False, **fields: Any) -> None:
+        with self._lock:
+            if tid not in self.tasks or (runner is not None and not self._is_current(runner)):
+                return
+            rt = self.runtime.setdefault(tid, self._fresh_runtime())
+            if runner is not None and runner.stop_event.is_set() and fields.get("status") in ("running", "starting"):
+                fields.pop("status")
+            rt.update(fields)
+            if inc_checks:
+                rt["checks"] += 1
+            if inc_errors:
+                rt["errors"] += 1
+            self._dirty_tasks.add(tid)
+
+    def _runner_finished(self, runner: TaskRunner) -> None:
+        with self._lock:
+            if self._is_current(runner):
+                rt = self.runtime.get(runner.task_id)
+                if rt is not None and rt["status"] != "error":
+                    rt["status"] = "idle"
+                if rt is not None:
+                    rt["status_text"] = ""
+                self.runners.pop(runner.task_id, None)
+                self._dirty_tasks.add(runner.task_id)
+        self.bus.log("info", "Stopped", task_id=runner.task_id, task_name=runner.task.get("name", ""))
+
+    def _task_crashed(self, runner: TaskRunner) -> None:
+        with self._lock:
+            t = self.tasks.get(runner.task_id)
+            if t is not None and self._is_current(runner):
+                t["running"] = False
+                self._save_tasks()
+
+    def _task_log(self, tid: str, level: str, msg: str) -> None:
+        t = self.tasks.get(tid)
+        self.bus.log(level, msg, task_id=tid, task_name=t["name"] if t else "")
+
+    def _on_alert(self, runner: TaskRunner, alert: Alert) -> None:
+        if not isinstance(alert, Alert):
+            raise TypeError("monitors must report Alert objects")
+        tid = runner.task_id
+        with self._lock:
+            if not self._is_current(runner):
+                return
+            t = self.tasks.get(tid)
+            if t is None:
+                return
+            cls = self.monitors.get(t["type"])
+            self.runtime[tid]["alerts"] += 1
+            self._dirty_tasks.add(tid)
+            task_name, webhook = t["name"], t.get("webhook_url") or self.settings["webhook_url"]
+            settings = dict(self.settings)
+        entry = {"task_id": tid, "task_name": task_name, "type": t["type"],
+                 "type_name": cls.name if cls else t["type"], **alert.to_dict()}
+        self.bus.alert(entry)
+        self._alerts_dirty = True
+        self.bus.log("alert", f"{alert.kind_label}: {alert.title}", task_id=tid, task_name=task_name)
+        if webhook:
+            payload = build_payload(alert, task_name=task_name, username=settings["webhook_username"],
+                                    avatar_url=settings["webhook_avatar_url"],
+                                    content=alert.content or settings["webhook_content"])
+            self.notifier.send(webhook, payload, label=task_name)
+        elif tid not in self._warned_no_webhook:
+            self._warned_no_webhook.add(tid)
+            self.bus.log("warning", "No Discord webhook set: alerts only show in Activity. "
+                                    "Add one in Settings.", task_id=tid, task_name=task_name)
+
+    # ------------------------------------------------------------------ proxies
+    def _proxy_lines(self, list_id: str | None) -> list[str]:
+        with self._lock:
+            plist = self.proxy_lists.get(list_id or "")
+            return list(plist["proxies"]) if plist else []
+
+    def _proxy_view(self, plist: dict) -> dict:
+        used_by = sum(1 for t in self.tasks.values() if t.get("proxy_list_id") == plist["id"])
+        return {"id": plist["id"], "name": plist["name"], "proxies": plist["proxies"],
+                "count": len(plist["proxies"]), "used_by": used_by, "created_at": plist.get("created_at")}
+
+    def list_proxy_lists(self) -> list[dict]:
+        with self._lock:
+            return [self._proxy_view(p) for p in self.proxy_lists.values()]
+
+    def save_proxy_list(self, payload: dict, list_id: str | None = None) -> dict:
+        if not isinstance(payload, dict):
+            raise ApiError("Expected a JSON object")
+        name = truncate(str(payload.get("name") or "").strip(), 60)
+        raw = payload.get("proxies", "")
+        good, errors = parse_proxy_list(raw)
+        if errors:
+            more = f" (+{len(errors) - 3} more)" if len(errors) > 3 else ""
+            raise ApiError("Some proxies could not be read: " + "; ".join(errors[:3]) + more)
+        with self._lock:
+            if list_id is not None:
+                plist = self.proxy_lists.get(list_id)
+                if plist is None:
+                    raise ApiError("Proxy list not found", 404)
+                changed = plist["proxies"] != good
+                plist.update(name=name or plist["name"], proxies=good)
+            else:
+                if not good:
+                    raise ApiError("Paste at least one proxy")
+                list_id = new_id("p")
+                plist = {"id": list_id, "name": name or f"Proxy list {len(self.proxy_lists) + 1}",
+                         "proxies": good, "created_at": now_ms()}
+                self.proxy_lists[list_id] = plist
+                changed = False
+            self.storage.save("proxies", list(self.proxy_lists.values()))
+            view = self._proxy_view(plist)
+        if changed:
+            self._restart_running(lambda t: t.get("proxy_list_id") == list_id, reason="proxy list updated")
+        self.bus.publish("proxies", self.list_proxy_lists())
+        return view
+
+    def delete_proxy_list(self, list_id: str) -> None:
+        with self._lock:
+            if list_id not in self.proxy_lists:
+                raise ApiError("Proxy list not found", 404)
+            del self.proxy_lists[list_id]
+            affected = [tid for tid, t in self.tasks.items() if t.get("proxy_list_id") == list_id]
+            for tid in affected:
+                self.tasks[tid]["proxy_list_id"] = None
+                self._dirty_tasks.add(tid)
+            self.storage.save("proxies", list(self.proxy_lists.values()))
+            self._save_tasks()
+        self._restart_running(lambda t: t["id"] in affected, reason="proxy list deleted, now without proxies")
+        self.bus.publish("proxies", self.list_proxy_lists())
+
+    def test_proxies(self, payload: dict) -> dict:
+        payload = payload if isinstance(payload, dict) else {}
+        url = str(payload.get("url") or "https://www.google.com/generate_204").strip()
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        if payload.get("list_id"):
+            lines = self._proxy_lines(payload["list_id"])
+        else:
+            lines, errors = parse_proxy_list(payload.get("proxies", ""))
+            if errors:
+                raise ApiError(errors[0])
+        if not lines:
+            raise ApiError("No proxies to test")
+        lines = lines[:200]
+        settings = self.get_settings()
+        timeout = min(15.0, float(settings["request_timeout_s"]))
+
+        def one(line: str) -> dict:
+            proxy = parse_proxy(line)
+            client = HttpClient(rotator=ProxyRotator([line]), prefer=settings["http_client"],
+                                impersonate=settings["impersonate"], timeout=timeout)
+            try:
+                resp = client.get(url)
+                ok = resp.status < 400
+                return {"proxy": proxy.masked, "ok": ok, "status": resp.status, "ms": resp.elapsed_ms,
+                        "error": "" if ok else f"HTTP {resp.status}"}
+            except NetworkError as exc:
+                return {"proxy": proxy.masked, "ok": False, "status": 0, "ms": None, "error": str(exc)[:160]}
+            finally:
+                client.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            results = list(pool.map(one, lines))
+        good = sum(1 for r in results if r["ok"])
+        return {"url": url, "results": results, "ok": good, "total": len(results)}
+
+    # ------------------------------------------------------------------ alerts / webhook
+    def list_alerts(self, limit: int = 200) -> list[dict]:
+        return list(self.bus.alerts)[-limit:][::-1]
+
+    def clear_alerts(self) -> None:
+        self.bus.alerts.clear()
+        self._alerts_dirty = True
+        self.bus.publish("alerts_cleared", True)
+
+    def test_webhook(self, payload: dict) -> dict:
+        payload = payload if isinstance(payload, dict) else {}
+        settings = self.get_settings()
+        url = str(payload.get("url") or settings["webhook_url"] or "").strip()
+        if not url:
+            raise ApiError("Paste your Discord webhook URL first")
+        alert = Alert(kind="test", title="MonitorApp is connected ✅",
+                      description="Alerts from your monitors will show up in this channel.",
+                      store="MonitorApp")
+        alert.add_field("Store types", ", ".join(sorted(c.name for c in self.monitors.values())), inline=False)
+        body = build_payload(alert, task_name="Webhook test", username=settings["webhook_username"],
+                             avatar_url=settings["webhook_avatar_url"], content="")
+        ok, msg = self.notifier.send_now(url, body)
+        warning = "" if is_discord_webhook(url) else "This doesn't look like a Discord webhook URL."
+        return {"ok": ok, "message": msg, "warning": warning}

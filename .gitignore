@@ -1,0 +1,20 @@
+# Runtime data: settings (incl. your webhook), tasks, proxies, monitor state, logs
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Builds
+build/
+dist/
+*.spec
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
