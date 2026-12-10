@@ -1739,7 +1739,9 @@ def test_bootstrap(server):
     assert headers["cache-control"] == "no-store"
     data = json.loads(body)
     assert set(data) == {"app", "version", "meta", "settings", "discord_health", "tasks", "proxy_lists",
-                         "alerts", "logs"}
+                         "alerts", "logs", "remote", "client"}
+    assert data["client"] == {"remote": False, "device": None}  # the PC's own dashboard
+    assert data["remote"]["enabled"] is False and data["remote"]["listening"] is False
     assert (data["app"], data["version"]) == (APP_NAME, __version__)
     types = [t["type"] for t in data["meta"]["monitor_types"]]
     assert {"page", "shopify", "rockstar", "dummy_test"} <= set(types)

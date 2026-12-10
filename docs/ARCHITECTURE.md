@@ -3,14 +3,16 @@
 MonitorApp is a local desktop app: a Python backend runs the monitors and serves a
 web UI on `http://127.0.0.1:8686`, shown in an app window (pywebview, or Edge/Chrome
 in `--app` mode). There are no required third-party packages; `curl_cffi` is strongly
-recommended (browser TLS fingerprint, far fewer 429s).
+recommended (browser TLS fingerprint, far fewer 429s). With *Phone access* on, a paired
+phone can use the same UI over the home network or Tailscale (see below).
 
 ```
 main.py                     entry point (py main.py / run.bat)
 monitorapp/
   app.py                    starts engine + server + window, CLI flags, one copy per data folder
   engine.py                 tasks, proxy lists, settings; one thread per running task
-  server.py                 stdlib HTTP server: JSON API + SSE + static UI
+  server.py                 stdlib HTTP server: JSON API + SSE + static UI (local and phone listeners)
+  remote.py                 phone access: pairing codes, paired devices, the phone listener's life
   storage.py                JSON files in data/ (settings, tasks, proxies, alerts, state/)
   events.py                 event bus -> SSE, in-memory log & alert history
   http.py                   HttpClient (curl_cffi or urllib), proxies, errors
@@ -134,10 +136,72 @@ Quit = Settings → Quit (`POST /api/shutdown`), Ctrl+C / Ctrl+Break, SIGTERM, o
 Windows) closing the console window, logging off or shutting down: a console handler
 runs the same clean shutdown within Windows' ~5 s limit.
 
+Quitting also stops phone access first (see below), so a phone can't change anything
+while the app saves and exits.
+
 `app.py` holds a lock on `data/instance.lock` for the life of the process and writes
 the real port to `data/instance.json`. A second launch on the same data folder can't
 take the lock: it opens the running copy's window instead (whatever port it ended up
 on) and exits, so two engines never run the same tasks.
+
+### Phone access
+
+There are two listeners, both served by `server.Handler`; a `remote` flag on the bound
+handler class tells them apart. **Trust is decided by which listener accepted the
+connection**, never by the peer address or the Host header: a request to the phone port
+from 127.0.0.1 is remote too.
+
+* **Local** (`127.0.0.1:8686`, next free port up to +19): the PC's own dashboard, trusted.
+  Host allowlist, `X-MonitorApp`, Origin and `Sec-Fetch-Site` checks as described under
+  *HTTP API*.
+* **Phone** (`0.0.0.0:<remote_port>`, default 8676): bound **only while
+  `settings.remote_access` is on** (on Windows, binding to the network makes the firewall
+  ask to allow Python, so it never happens unasked). `remote.RemoteAccess.apply()` starts,
+  stops or rebinds it live when `remote_access`/`remote_port` change (and once at start-up);
+  one switch at a time under a lock. A port that can't be bound (in use, reserved by
+  Windows, the dashboard's own port) is reported in the phone status `error` and the log;
+  the local listener is never affected. Stopping it ends every phone connection: open
+  event streams are woken and closed, kept-alive connections are shut down, and their
+  threads get up to 2 s to finish. Turning phone access off keeps the paired devices.
+
+On the phone listener the UI files (index.html, js, css, icons, manifest, and `/pair`,
+which is the app shell) are served to anyone, so an unpaired phone can show the pairing
+screen. Every `/api/*` request except `GET /api/ping` and `POST /api/pair` needs a paired
+device's cookie, or gets **401 `{"error": "not_paired"}`**; `X-MonitorApp` is required as
+on the PC, and writes need `Origin` to be exactly `http://<Host>`. The Host is not
+checked there: the cookie (`HttpOnly; SameSite=Strict`) is what stops DNS rebinding and
+CSRF. Responses carry the same `Cache-Control: no-store` and the CSP (with
+`frame-ancestors 'none'`) on index.html. Phone handlers time out after 120 s of silence,
+so a phone that left the network doesn't hold a thread.
+
+**Pairing.** On the PC, `POST /api/remote/pairing` makes an 8-character Crockford base32
+code (from `secrets`), valid 10 minutes, single use, replacing any earlier one; the
+response has one `http://<address>:<port>/pair?code=...` URL per address (LAN first, then
+Tailscale) for the QR code. The code is never in `GET /api/remote`, the bootstrap, a log
+line or an event. The phone sends `POST /api/pair {code, name?}`: case, spaces and dashes
+don't matter, O/I/L read as 0/1, and the comparison is constant-time. Five wrong codes
+cancel the code. Success creates a device and sets
+`monitorapp_device=<token>; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000` (no
+`Secure`: it is plain http on a private network; Tailscale encrypts its own traffic).
+Pairing, wrong codes, cancellations and expiry are logged.
+
+**Devices** live in `data/devices.json`: `[{id, name, token_hash, created_at, last_seen,
+last_ip}]`, where `token_hash` is the SHA-256 hex of the 32-byte url-safe token; the token
+itself is never stored or returned. `last_seen`/`last_ip` are saved at most once a minute
+per device. Removing a device (any device from the PC; a phone only itself, which also
+clears its cookie) rejects its next request and closes its open event streams.
+
+**PC only** (a phone gets 403 `{"error": "That can only be done on the PC"}`): changing
+`remote_access` or `remote_port` (sending their current values back is fine), creating or
+cancelling a pairing code, removing another device, and `POST /api/shutdown`. Everything
+else works from a phone, and its changes are logged with the device's name, e.g.
+`Phone 'Pixel 7': stopped Shopify · kith.com`.
+
+**Addresses** (`remote.local_addresses`): the PC's IPv4 addresses that are private
+(RFC 1918) or Tailscale (100.64.0.0/10), from `getaddrinfo(gethostname())` plus the
+UDP-connect trick toward 8.8.8.8 and 100.100.100.100 (which only looks up a route: nothing
+is sent). Loopback, link-local and public addresses are left out. Re-read on every request
+for the status.
 
 ### Data files
 
@@ -149,6 +213,9 @@ it. `write_json` writes a temp file, fsyncs it and replaces the target; lone
 surrogates are written as `\u` escapes.
 
 ## HTTP API (all JSON, same origin)
+
+This section describes the local listener; the phone listener adds a device cookie
+and a stricter Origin rule (see *Phone access*).
 
 Every `/api/*` request except `GET /api/ping` must send `X-MonitorApp: 1`, reads
 included, or gets 403: other websites can't send it, and neither can a monitor that a
@@ -162,7 +229,7 @@ isn't `same-origin`. Responses are ASCII JSON (`\u` escapes). Errors are
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | GET | `/api/ping` | (no header needed) | `{app, version}` |
-| GET | `/api/bootstrap` | | `{app, version, meta, settings, discord_health, tasks, proxy_lists, alerts (newest first, 100), logs (oldest first, 400)}` |
+| GET | `/api/bootstrap` | | `{app, version, meta, settings, discord_health, tasks, proxy_lists, alerts (newest first, 100), logs (oldest first, 400), remote: RemoteStatus, client: {remote: bool, device: {id, name} \| null}}` |
 | GET | `/api/meta` | | `{monitor_types: [TypeMeta], http_backends: {curl_cffi: bool, urllib: true}, impersonate_choices, in_venv: bool, install_curl_cffi}` |
 | GET/PUT | `/api/settings` | partial Settings | Settings |
 | GET | `/api/tasks` | | `[TaskView]` |
@@ -179,7 +246,11 @@ isn't `same-origin`. Responses are ASCII JSON (`\u` escapes). Errors are
 | GET/DELETE | `/api/alerts` | `?limit=` | `[AlertEntry]` newest first |
 | GET/DELETE | `/api/logs` | `?task_id=&limit=` | `[LogEntry]` oldest first |
 | POST | `/api/webhook/test` | `{url?}` (defaults to saved) | `{ok, message, warning}` |
-| POST | `/api/shutdown` | | `{ok}`, then the app quits |
+| POST | `/api/shutdown` | | `{ok}`, then the app quits (PC only) |
+| GET | `/api/remote` | | RemoteStatus (`current` marks the asking phone) |
+| POST/DELETE | `/api/remote/pairing` | | POST: `{code, expires_at, urls: ["http://<addr>:<port>/pair?code=..."]}` / DELETE: `{ok}` (PC only) |
+| DELETE | `/api/remote/devices/{id}` | | `{ok}`; a phone may only remove itself (and its cookie is cleared) |
+| POST | `/api/pair` | `{code, name?}` (phone listener only; no cookie needed) | `{ok, device: {id, name}}` + `Set-Cookie`, or 403 `{"error": "Wrong or expired code"}` |
 
 A task's `name` that is still its automatic name (`Shopify · kith.com`) follows a
 changed store/URL on PUT, even when the client sends the old name back; a custom name is
@@ -217,7 +288,17 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
 {"webhook_url": "", "webhook_username": "MonitorApp", "webhook_avatar_url": "", "webhook_content": "",
  "default_delay_ms": 5000, "http_client": "auto|curl_cffi|urllib", "impersonate": "chrome|edge|safari|firefox",
  "request_timeout_s": 20, "resume_on_launch": true, "theme": "system|dark|light", "sound": false,
- "desktop_notifications": false}
+ "desktop_notifications": false,
+ "remote_access": false,             // phone access on/off (PC only)
+ "remote_port": 8676}                // 1024-65535, not the dashboard's port (PC only)
+
+// RemoteStatus (phone access)
+{"enabled": true, "listening": true, "port": 8676,
+ "error": "",                        // why it isn't listening although enabled (port in use, ...)
+ "addresses": [{"kind": "lan|tailscale", "address": "192.168.1.20", "url": "http://192.168.1.20:8676/"}],
+ "devices": [{"id": "d_...", "name": "Pixel 7", "created_at": ..., "last_seen": ..., "last_ip": "192.168.1.30",
+              "current": false}],    // true for the phone that is asking
+ "pairing": {"active": false, "expires_at": 1765350600000 | null}}
 
 // ProxyListView
 {"id": "p_...", "name": "Resi US", "proxies": ["host:port:user:pass", ...], "count": 25, "used_by": 3, "created_at": ...}
@@ -255,3 +336,4 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
 | `settings` | Settings |
 | `proxies` | `[ProxyListView]` |
 | `discord_health` | DiscordHealth, whenever it changes |
+| `remote` | RemoteStatus, when phone access is turned on/off or fails, a device is paired or removed, or pairing starts/ends (each phone's stream marks its own device `current`) |

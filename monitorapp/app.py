@@ -1,4 +1,4 @@
-"""Start MonitorApp: engine + local web server + an app window.
+"""Start MonitorApp: engine + local web server (+ phone access if it is on) + an app window.
 
 Window, in order of preference:
   1. pywebview, if installed (a real native window; closing it quits the app)
@@ -247,8 +247,15 @@ def _run(args: argparse.Namespace, data_dir: Path) -> int:
     write_json(instance_file, {"port": port, "pid": os.getpid()})
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5}, name="http", daemon=True).start()
     engine.start()
+    app.remote.apply()  # phone access: listens on the network only while it is turned on
 
     _console(f"\n  {APP_NAME} {__version__} is running at {url}")
+    remote = app.remote.status()
+    if remote["listening"]:
+        urls = ", ".join(a["url"] for a in remote["addresses"])
+        _console(f"  Phone access: {urls}" if urls else f"  Phone access is on (port {remote['port']})")
+    elif remote["error"]:
+        _console(f"  Phone access could not start: {remote['error']}")
     _console(f"  Data folder: {data_dir}")
     _console("  Keep this window open while monitoring. Press Ctrl+C to quit.\n")
 
@@ -305,6 +312,7 @@ def _run(args: argparse.Namespace, data_dir: Path) -> int:
         pass
     _console("  Stopping monitors...")
     server.closing = True
+    app.remote.close()  # phones can't change anything while we quit
     if engine.notifier.pending():
         _console(f"  Sending {engine.notifier.pending()} queued Discord alert(s)...")
     if console_closing.is_set():  # Windows gives us about 5 s in all

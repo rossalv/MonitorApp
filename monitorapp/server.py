@@ -1,13 +1,22 @@
-"""Local web server: serves the UI and a small JSON API, plus a Server-Sent
-Events stream for live updates. Listens on 127.0.0.1 only.
+"""Web server: serves the UI and a small JSON API, plus a Server-Sent Events
+stream for live updates.
 
-Security for a localhost app: requests must carry a Host of 127.0.0.1/localhost
-(blocks DNS-rebinding), and every API request (reads too, except /api/ping) must
-send the ``X-MonitorApp: 1`` header, which a web page on another origin cannot do
-without a CORS preflight that this server never approves, and which a monitor
-redirected here by a store never sends. Writes also need a JSON body and no
-foreign Origin. The event stream (EventSource can't send headers) refuses
-browsers that say the request is not same-origin.
+Two listeners share this code. The *local* one (127.0.0.1) is the PC's own
+dashboard. Requests to it must carry a Host of 127.0.0.1/localhost (blocks
+DNS-rebinding), and every API request (reads too, except /api/ping) must send the
+``X-MonitorApp: 1`` header, which a web page on another origin cannot do without a
+CORS preflight that this server never approves, and which a monitor redirected here
+by a store never sends. Writes also need a JSON body and no foreign Origin. The
+event stream (EventSource can't send headers) refuses browsers that say the request
+is not same-origin.
+
+The *remote* one (phone access, see remote.py) exists only while it is turned on.
+Every request it accepts is remote, whatever the peer address. It serves the UI
+files to anyone (a phone must see the pairing screen), but every API request except
+/api/ping and /api/pair needs a paired device's cookie (HttpOnly, SameSite=Strict:
+the defence against DNS rebinding and CSRF there, so the Host isn't checked), the
+X-MonitorApp header, and for writes an Origin equal to http://<Host>. A few things
+can only be done on the PC (see ``local=True`` routes and ``App.update_settings``).
 """
 
 from __future__ import annotations
@@ -17,17 +26,20 @@ import logging
 import mimetypes
 import queue
 import re
+import socket
 import sys
 import threading
-from http import HTTPStatus
+import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 from . import APP_NAME, __version__
 from .engine import ApiError, Engine
-from .util import scrub_surrogates
+from .remote import CLEAR_COOKIE, PC_ONLY, WRONG_CODE, RemoteAccess, device_cookie, token_from_cookies
+from .util import scrub_surrogates, valid_port
 
 log = logging.getLogger("monitorapp.server")
 
@@ -36,8 +48,32 @@ MAX_BODY = 2 * 1024 * 1024
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
-Route = tuple[str, re.Pattern, Callable[..., Any]]
+NOT_PAIRED = {"error": "not_paired"}
+REMOTE_OPEN = {("GET", "/api/ping"), ("POST", "/api/pair")}  # the only API calls an unpaired phone may make
+BULK_DONE = {"start": "started", "stop": "stopped", "delete": "deleted"}
+
+
+@dataclass
+class Client:
+    """Who sent a request: the PC (local listener) or a phone (remote listener)."""
+    remote: bool = False
+    device: dict | None = None  # the paired device (remote only)
+    ip: str = ""
+    set_cookie: str = ""  # a Set-Cookie value a route wants sent back
+
+    @property
+    def device_id(self) -> str | None:
+        return self.device["id"] if self.device else None
+
+
+class Route(NamedTuple):
+    method: str
+    pattern: re.Pattern
+    fn: Callable[..., Any]  # fn(query, body, client, **path_groups)
+    local: bool  # the PC only: a phone gets 403
+    note: str | Callable[[Any, Any], str]  # what a phone did, for the log ("stopped {}": {} = the task)
 
 
 class App:
@@ -46,38 +82,51 @@ class App:
     def __init__(self, engine: Engine, on_shutdown: Callable[[], None] | None = None):
         self.engine = engine
         self.on_shutdown = on_shutdown
+        # Phone access. Its listener starts only when remote.apply() finds it turned on.
+        self.remote = RemoteAccess(engine, lambda port: make_server(self, "0.0.0.0", port, tries=1, remote=True))
         e = engine
         r: list[Route] = []
 
-        def add(method: str, pattern: str, fn: Callable[..., Any]) -> None:
-            r.append((method, re.compile("^" + pattern + "$"), fn))
+        def add(method: str, pattern: str, fn: Callable[..., Any], *, local: bool = False,
+                note: str | Callable[[Any, Any], str] = "") -> None:
+            r.append(Route(method, re.compile("^" + pattern + "$"), fn, local, note))
 
-        add("GET", "/api/ping", lambda q, b: {"app": APP_NAME, "version": __version__})
-        add("GET", "/api/bootstrap", lambda q, b: self.bootstrap())
-        add("GET", "/api/meta", lambda q, b: e.meta())
-        add("GET", "/api/settings", lambda q, b: e.get_settings())
-        add("PUT", "/api/settings", lambda q, b: e.update_settings(b))
-        add("GET", "/api/tasks", lambda q, b: e.list_tasks())
-        add("POST", "/api/tasks", lambda q, b: e.create_tasks(b))
-        add("POST", "/api/tasks/bulk", lambda q, b: self._bulk(b))
-        add("GET", "/api/tasks/(?P<tid>[\\w-]+)", lambda q, b, tid: e.get_task(tid))
-        add("PUT", "/api/tasks/(?P<tid>[\\w-]+)", lambda q, b, tid: e.update_task(tid, b))
-        add("DELETE", "/api/tasks/(?P<tid>[\\w-]+)", lambda q, b, tid: self._delete_task(tid))
-        add("POST", "/api/tasks/(?P<tid>[\\w-]+)/start", lambda q, b, tid: self._ok(e.start_task(tid)))
-        add("POST", "/api/tasks/(?P<tid>[\\w-]+)/stop", lambda q, b, tid: self._ok(e.stop_task(tid)))
-        add("POST", "/api/tasks/(?P<tid>[\\w-]+)/duplicate", lambda q, b, tid: e.duplicate_task(tid))
-        add("POST", "/api/tasks/(?P<tid>[\\w-]+)/reset-state", lambda q, b, tid: e.reset_state(tid))
-        add("GET", "/api/proxies", lambda q, b: e.list_proxy_lists())
-        add("POST", "/api/proxies", lambda q, b: e.save_proxy_list(b))
-        add("POST", "/api/proxies/test", lambda q, b: e.test_proxies(b))
-        add("PUT", "/api/proxies/(?P<pid>[\\w-]+)", lambda q, b, pid: e.save_proxy_list(b, pid))
-        add("DELETE", "/api/proxies/(?P<pid>[\\w-]+)", lambda q, b, pid: self._ok(e.delete_proxy_list(pid)))
-        add("GET", "/api/alerts", lambda q, b: e.list_alerts(_int(q, "limit", 200)))
-        add("DELETE", "/api/alerts", lambda q, b: self._ok(e.clear_alerts()))
-        add("GET", "/api/logs", lambda q, b: self.logs(q))
-        add("DELETE", "/api/logs", lambda q, b: self._ok(e.bus.logs.clear()))
-        add("POST", "/api/webhook/test", lambda q, b: e.test_webhook(b))
-        add("POST", "/api/shutdown", lambda q, b: self.shutdown())
+        task = "/api/tasks/(?P<tid>[\\w-]+)"
+        add("GET", "/api/ping", lambda q, b, c: {"app": APP_NAME, "version": __version__})
+        add("GET", "/api/bootstrap", lambda q, b, c: self.bootstrap(c))
+        add("GET", "/api/meta", lambda q, b, c: e.meta())
+        add("GET", "/api/settings", lambda q, b, c: e.get_settings())
+        add("PUT", "/api/settings", lambda q, b, c: self.update_settings(b, c), note="changed settings")
+        add("GET", "/api/tasks", lambda q, b, c: e.list_tasks())
+        add("POST", "/api/tasks", lambda q, b, c: e.create_tasks(b), note=_added_tasks)
+        add("POST", "/api/tasks/bulk", lambda q, b, c: self._bulk(b), note=_bulk_done)
+        add("GET", task, lambda q, b, c, tid: e.get_task(tid))
+        add("PUT", task, lambda q, b, c, tid: e.update_task(tid, b), note="edited {}")
+        add("DELETE", task, lambda q, b, c, tid: self._delete_task(tid), note="deleted {}")
+        add("POST", task + "/start", lambda q, b, c, tid: self._ok(e.start_task(tid)), note="started {}")
+        add("POST", task + "/stop", lambda q, b, c, tid: self._ok(e.stop_task(tid)), note="stopped {}")
+        add("POST", task + "/duplicate", lambda q, b, c, tid: e.duplicate_task(tid), note="duplicated {}")
+        add("POST", task + "/reset-state", lambda q, b, c, tid: e.reset_state(tid), note="reset {}")
+        add("GET", "/api/proxies", lambda q, b, c: e.list_proxy_lists())
+        add("POST", "/api/proxies", lambda q, b, c: e.save_proxy_list(b),
+            note=lambda b, res: f"added proxy list {res['name']}")
+        add("POST", "/api/proxies/test", lambda q, b, c: e.test_proxies(b))
+        add("PUT", "/api/proxies/(?P<pid>[\\w-]+)", lambda q, b, c, pid: e.save_proxy_list(b, pid),
+            note="edited proxy list {}")
+        add("DELETE", "/api/proxies/(?P<pid>[\\w-]+)", lambda q, b, c, pid: self._ok(e.delete_proxy_list(pid)),
+            note="deleted proxy list {}")
+        add("GET", "/api/alerts", lambda q, b, c: e.list_alerts(_int(q, "limit", 200)))
+        add("DELETE", "/api/alerts", lambda q, b, c: self._ok(e.clear_alerts()), note="cleared Activity")
+        add("GET", "/api/logs", lambda q, b, c: self.logs(q))
+        add("DELETE", "/api/logs", lambda q, b, c: self._ok(e.bus.logs.clear()), note="cleared the log")
+        add("POST", "/api/webhook/test", lambda q, b, c: e.test_webhook(b), note="tested the Discord webhook")
+        add("POST", "/api/shutdown", lambda q, b, c: self.shutdown(), local=True)
+        # Phone access
+        add("GET", "/api/remote", lambda q, b, c: self.remote.status(c.device_id))
+        add("POST", "/api/remote/pairing", lambda q, b, c: self.remote.start_pairing(), local=True)
+        add("DELETE", "/api/remote/pairing", lambda q, b, c: self._ok(self.remote.cancel_pairing()), local=True)
+        add("DELETE", "/api/remote/devices/(?P<did>[\\w-]+)", lambda q, b, c, did: self._remove_device(c, did))
+        add("POST", "/api/pair", lambda q, b, c: self._pair(b, c))
         self.routes = r
 
     @staticmethod
@@ -104,7 +153,44 @@ class App:
         items = [x for x in snapshot if not tid or x.get("task_id") == tid]
         return items[-limit:]
 
-    def bootstrap(self) -> dict:
+    def update_settings(self, body: Any, client: Client) -> dict:
+        if not isinstance(body, dict):
+            raise ApiError("Expected a JSON object")
+        before = self.engine.get_settings()
+        same = {"remote_access": lambda v: bool(v) == before["remote_access"],
+                "remote_port": lambda v: valid_port(v) == before["remote_port"]}
+        changes = [k for k, is_same in same.items() if k in body and not is_same(body[k])]
+        if client.remote and changes:
+            raise ApiError(PC_ONLY, 403)  # a phone can't turn phone access off (or move it) under itself
+        if "remote_port" in changes and valid_port(body["remote_port"]) == self.remote.local_port:
+            raise ApiError(f"Port {self.remote.local_port} is the dashboard's own port. Choose another port.")
+        after = self.engine.update_settings(body)
+        if changes:
+            self.remote.apply()  # starts, stops or moves the phone listener right away
+        return after
+
+    def _pair(self, body: Any, client: Client) -> dict:
+        if not client.remote:
+            raise ApiError("Pair on the phone: open the address shown on the PC there", 403)
+        if not isinstance(body, dict):
+            raise ApiError("Expected a JSON object")
+        paired = self.remote.pair(body.get("code"), body.get("name"), client.ip)
+        if paired is None:
+            raise ApiError(WRONG_CODE, 403)
+        device, token = paired
+        client.set_cookie = device_cookie(token)
+        return {"ok": True, "device": {"id": device["id"], "name": device["name"]}}
+
+    def _remove_device(self, client: Client, device_id: str) -> dict:
+        if client.remote and device_id != client.device_id:
+            raise ApiError(PC_ONLY, 403)  # a phone may only sign itself out
+        self.remote.remove_device(device_id, signed_out=client.remote)
+        if client.remote:
+            client.set_cookie = CLEAR_COOKIE
+        return {"ok": True}
+
+    def bootstrap(self, client: Client | None = None) -> dict:
+        client = client or Client()
         e = self.engine
         return {
             "app": APP_NAME,
@@ -116,6 +202,10 @@ class App:
             "proxy_lists": e.list_proxy_lists(),
             "alerts": e.list_alerts(100),
             "logs": list(e.bus.logs)[-400:],
+            "remote": self.remote.status(client.device_id),
+            "client": {"remote": client.remote,
+                       "device": {"id": client.device["id"], "name": client.device.get("name") or "Phone"}
+                       if client.device else None},
         }
 
     def shutdown(self) -> dict:
@@ -123,17 +213,28 @@ class App:
             threading.Timer(0.3, self.on_shutdown).start()
         return {"ok": True}
 
-    def dispatch(self, method: str, path: str, query: dict, body: Any) -> tuple[int, Any]:
+    def dispatch(self, method: str, path: str, query: dict, body: Any,
+                 client: Client | None = None) -> tuple[int, Any]:
+        client = client or Client()
         path_matched = False
-        for m, pattern, fn in self.routes:
-            match = pattern.match(path)
+        for route in self.routes:
+            match = route.pattern.match(path)
             if not match:
                 continue
             path_matched = True
-            if m != method:
+            if route.method != method:
                 continue
+            if route.local and client.remote:
+                return 403, {"error": PC_ONLY}
+            groups = match.groupdict()
             try:
-                return 200, fn(query, body, **match.groupdict())
+                subject = self._subject(groups) if client.remote and route.note else ""
+                result = route.fn(query, body, client, **groups)
+                if client.remote and route.note:
+                    note = route.note(body, result) if callable(route.note) else route.note.format(subject)
+                    name = client.device.get("name") if client.device else ""
+                    self.engine.bus.log("info", f"Phone '{name or 'Phone'}': {note}")
+                return 200, result
             except ApiError as exc:
                 return exc.status, {"error": str(exc)}
             except Exception as exc:
@@ -142,6 +243,27 @@ class App:
         if path_matched:
             return 405, {"error": "Method not allowed"}
         return 404, {"error": "Not found"}
+
+    def _subject(self, groups: dict) -> str:
+        """The name of the task or proxy list a phone's request is about (before it changes)."""
+        if "tid" in groups:
+            try:
+                return self.engine.get_task(groups["tid"])["name"]
+            except ApiError:
+                return groups["tid"]
+        if "pid" in groups:
+            return next((p["name"] for p in self.engine.list_proxy_lists() if p["id"] == groups["pid"]),
+                        groups["pid"])
+        return ""
+
+
+def _added_tasks(body: Any, views: list[dict]) -> str:
+    return f"added {views[0]['name']}" if len(views) == 1 else f"added {len(views)} tasks"
+
+
+def _bulk_done(body: Any, result: dict) -> str:
+    n = result["count"]
+    return f"{BULK_DONE.get(body.get('action'), 'changed')} {n} task{'' if n == 1 else 's'}"
 
 
 def _int(q: dict, key: str, default: int) -> int:
@@ -155,7 +277,8 @@ class Handler(BaseHTTPRequestHandler):
     server_version = f"{APP_NAME}/{__version__}"
     protocol_version = "HTTP/1.1"
     app: App  # set on the subclass created by make_server
-    allowed_hosts: set[str]
+    allowed_hosts: set[str]  # the local listener's Host allowlist
+    remote = False  # True on the phone-access listener: every request is from a phone
 
     def log_message(self, fmt: str, *args: Any) -> None:  # keep the console quiet
         log.debug("%s - %s", self.address_string(), fmt % args)
@@ -181,13 +304,27 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, status: int, data: Any) -> None:
+    def _json(self, status: int, data: Any, extra: dict | None = None) -> None:
         # ASCII with \u escapes: a lone surrogate from a store's data can't break the reply.
-        self._send(status, json.dumps(data).encode("ascii"), "application/json; charset=utf-8")
+        self._send(status, json.dumps(data).encode("ascii"), "application/json; charset=utf-8", extra)
 
     def _host_ok(self) -> bool:
         host = (self.headers.get("Host") or "").lower()
         return host in self.allowed_hosts
+
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        if self.remote:  # must be there, and be this very page (browsers send it with every write)
+            host = (self.headers.get("Host") or "").lower()
+            return bool(origin and host) and origin.lower() == f"http://{host}"
+        return not origin or urlsplit(origin).netloc.lower() in self.allowed_hosts
+
+    def _client(self) -> Client:
+        ip = str(self.client_address[0]) if self.client_address else ""
+        if not self.remote:
+            return Client(ip=ip)
+        token = token_from_cookies(self.headers.get("Cookie"))
+        return Client(remote=True, device=self.app.remote.devices.authenticate(token, ip), ip=ip)
 
     # -- verbs -------------------------------------------------------------------
     def do_GET(self) -> None:
@@ -213,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         self._body_read = False  # the handler object is reused for every request on a connection
         self._responded = False
         try:
-            if not self._host_ok():
+            if not self.remote and not self._host_ok():
                 self._send(403, b"Forbidden host", "text/plain")
                 return
             parts = urlsplit(self.path)
@@ -223,7 +360,11 @@ class Handler(BaseHTTPRequestHandler):
                 if site is not None and site != "same-origin":
                     self._json(403, {"error": "Cross-site request refused"})
                     return
-                self._events()
+                client = self._client()
+                if self.remote and client.device is None:
+                    self._json(401, NOT_PAIRED)
+                    return
+                self._events(client)
                 return
             if path.startswith("/api/"):
                 self._api(method, path, parse_qs(parts.query))
@@ -247,10 +388,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-MonitorApp") != "1" and not (method == "GET" and path == "/api/ping"):
             self._json(403, {"error": "Missing X-MonitorApp header"})
             return
+        client = self._client()
+        if self.remote and client.device is None and (method, path) not in REMOTE_OPEN:
+            self._json(401, NOT_PAIRED)  # the UI shows the pairing screen
+            return
         body: Any = {}
         if method != "GET":
-            origin = self.headers.get("Origin")
-            if origin and urlsplit(origin).netloc.lower() not in self.allowed_hosts:
+            if not self._origin_ok():
                 self._json(403, {"error": "Cross-origin request refused"})
                 return
             try:
@@ -276,8 +420,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if body is None:
                 body = {}
-        status, data = self.app.dispatch(method, path, query, body)
-        self._json(status, data)
+        status, data = self.app.dispatch(method, path, query, body, client)
+        self._json(status, data, {"Set-Cookie": client.set_cookie} if client.set_cookie else None)
 
     def _static(self, path: str) -> None:
         if path in ("", "/"):
@@ -305,9 +449,14 @@ class Handler(BaseHTTPRequestHandler):
                 "script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'")
         self._send(200, target.read_bytes(), ctype, extra)
 
-    def _events(self) -> None:
+    def _events(self, client: Client) -> None:
         bus = self.app.engine.bus
         q = bus.subscribe()
+        device_id = client.device_id
+        if device_id and not self.app.remote.track_stream(q, device_id):  # removed a moment ago
+            bus.unsubscribe(q)
+            self._json(401, NOT_PAIRED)
+            return
         try:
             self._responded = True
             self.send_response(200)
@@ -327,6 +476,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b": keep-alive\n\n")
                     self.wfile.flush()
                     continue
+                if getattr(q, "dead", False):
+                    break  # fell behind, or the device was removed / phone access turned off
+                if event == "remote" and device_id:
+                    data = {**data, "devices": [{**d, "current": d["id"] == device_id} for d in data["devices"]]}
                 payload = json.dumps(data, separators=(",", ":"))  # ASCII: see _json
                 self.wfile.write(f"event: {event}\ndata: {payload}\n\n".encode("ascii"))
                 self.wfile.flush()
@@ -334,6 +487,8 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             bus.unsubscribe(q)
+            if device_id:
+                self.app.remote.untrack_stream(q)
             self.close_connection = True
 
 
@@ -343,25 +498,70 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = sys.platform != "win32"
     closing = False
 
+    def __init__(self, *args: Any, **kwargs: Any):
+        self._conns: set[socket.socket] = set()  # open connections, so close_connections() can end them
+        self._conns_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._conns_lock:
+            self._conns.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request: Any) -> None:
+        with self._conns_lock:
+            self._conns.discard(request)
+        super().shutdown_request(request)
+
+    def close_connections(self, wait: float = 2.0) -> None:
+        """End every open connection (after shutdown()): a handler waiting for the next
+        request on a kept-alive connection sees it closed. Waits up to ``wait`` s for
+        their threads to finish."""
+        with self._conns_lock:
+            conns = list(self._conns)
+        for sock in conns:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            with self._conns_lock:
+                if not self._conns:
+                    return
+            time.sleep(0.02)
+
     def handle_error(self, request: Any, client_address: Any) -> None:
         # Browsers drop and reset kept-alive connections all the time (WinError 10053/10054):
-        # not worth a traceback in the console window the user keeps open.
-        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+        # not worth a traceback in the console window the user keeps open. Neither are the
+        # connections close_connections() ends.
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)) or self.closing:
             log.debug("connection from %s dropped", client_address)
             return
         log.exception("Error while handling a request from %s", client_address)
 
 
-def make_server(app: App, host: str = "127.0.0.1", port: int = 8686, tries: int = 20) -> Server:
-    """Bind to ``port``, or the next free one."""
+def make_server(app: App, host: str = "127.0.0.1", port: int = 8686, tries: int = 20,
+                remote: bool = False) -> Server:
+    """Bind to ``port``, or the next free one. ``remote=True`` makes the phone-access
+    listener (remote.py starts it with host 0.0.0.0 and tries=1): every request it
+    accepts is treated as coming from a phone."""
     last: OSError | None = None
     for p in range(port, port + tries):
-        handler = type("BoundHandler", (Handler,), {
-            "app": app,
-            "allowed_hosts": {f"127.0.0.1:{p}", f"localhost:{p}", f"[::1]:{p}"},
-        })
+        attrs: dict[str, Any] = {"app": app, "remote": remote,
+                                 "allowed_hosts": set() if remote else {f"127.0.0.1:{p}", f"localhost:{p}",
+                                                                        f"[::1]:{p}"}}
+        if remote:
+            attrs["timeout"] = 120  # a phone that left the network must not hold a thread forever
+        handler = type("RemoteHandler" if remote else "BoundHandler", (Handler,), attrs)
         try:
-            return Server((host, p), handler)
+            server = Server((host, p), handler)
         except OSError as exc:
             last = exc
+            continue
+        if not remote:
+            app.remote.local_port = p  # phone access must use another port
+        return server
+    if tries == 1 and last is not None:
+        raise last
     raise OSError(f"No free port between {port} and {port + tries - 1}: {last}")

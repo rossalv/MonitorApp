@@ -1,0 +1,649 @@
+"""Phone access: the remote listener, pairing, paired devices and what a phone may do.
+
+Everything runs on real sockets. A request to the remote port is remote even from
+127.0.0.1 (trust comes from the listener), so most tests act as a phone through it."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import queue
+import socket
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from monitorapp import app as app_mod
+from monitorapp import remote as remote_mod
+from monitorapp.remote import COOKIE_MAX_AGE, PC_ONLY, Devices, local_addresses, normalize_code
+from monitorapp.server import App, make_server
+from monitorapp.storage import DEFAULT_SETTINGS, Storage
+from tests.test_core import (MUTATE, add, call, closed_port, data_dir, dummy, eng,  # noqa: F401 (fixtures)
+                             make_engine, task_logs, wait_for)
+
+NOT_PAIRED = {"error": "not_paired"}
+WRONG = {"error": "Wrong or expired code"}
+FORBIDDEN = {"error": PC_ONLY}
+
+
+class Phone:
+    """A browser on a phone: talks to the remote listener and keeps the device cookie."""
+
+    def __init__(self, port: int, addr: str = "127.0.0.1", host: str | None = None):
+        self.port, self.addr = port, addr
+        self.host = host or f"{addr}:{port}"
+        self.token = ""
+
+    def call(self, method: str, path: str, body=None, *, origin: bool = True, app_header: bool = True,
+             extra: dict | None = None) -> tuple[int, dict, bytes]:
+        headers = {"Host": self.host, "Connection": "close"}
+        if app_header:
+            headers["X-MonitorApp"] = "1"
+        if method != "GET":
+            headers["Content-Type"] = "application/json"
+            if origin:
+                headers["Origin"] = f"http://{self.host}"
+        if self.token:
+            headers["Cookie"] = f"theme=dark; monitorapp_device={self.token}"
+        conn = http.client.HTTPConnection(self.addr, self.port, timeout=5)
+        try:
+            data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+            conn.request(method, path, body=data, headers={**headers, **(extra or {})})
+            resp = conn.getresponse()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        finally:
+            conn.close()
+
+    def json(self, method: str, path: str, body=None, **kw) -> tuple[int, object]:
+        status, _, raw = self.call(method, path, body, **kw)
+        return status, json.loads(raw)
+
+    def pair(self, code: str, name: str = "Pixel 7") -> tuple[int, dict, object]:
+        status, headers, raw = self.call("POST", "/api/pair", {"code": code, "name": name})
+        if status == 200:
+            self.token = headers["set-cookie"].split(";")[0].split("=", 1)[1]
+        return status, headers, json.loads(raw)
+
+
+def local_json(port: int, method: str, path: str, body=None) -> tuple[int, object]:
+    status, _, raw = call(port, method, path, body, MUTATE if method != "GET" else None)
+    return status, json.loads(raw)
+
+
+def start_local(app: App):
+    srv = make_server(app, port=closed_port())
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    return srv
+
+
+def stop_server(srv) -> None:
+    srv.closing = True
+    srv.shutdown()
+    srv.server_close()
+
+
+@pytest.fixture
+def addresses(monkeypatch):
+    """A PC with a LAN and a Tailscale address (whatever this machine really has)."""
+    monkeypatch.setattr(remote_mod, "_candidate_ips", lambda: ["192.168.1.20", "100.101.102.103"])
+
+
+@pytest.fixture
+def pc(eng, addresses):
+    """MonitorApp with phone access on: .local / .port are the dashboard's and the phones' ports."""
+    shutdowns: list[bool] = []
+    app = App(eng, on_shutdown=lambda: shutdowns.append(True))
+    srv = start_local(app)
+    ns = SimpleNamespace(eng=eng, app=app, local=srv.server_address[1], port=closed_port(), shutdowns=shutdowns)
+    status, settings = local_json(ns.local, "PUT", "/api/settings", {"remote_access": True, "remote_port": ns.port})
+    assert status == 200 and (settings["remote_access"], settings["remote_port"]) == (True, ns.port)
+    yield ns
+    app.remote.close()
+    stop_server(srv)
+
+
+def paired(pc, name: str = "Pixel 7", **kw) -> Phone:
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    phone = Phone(pc.port, **kw)
+    status, _, body = phone.pair(code, name)
+    assert status == 200, body
+    return phone
+
+
+def open_stream(phone: Phone, extra: str = ""):
+    """Open /api/events as the phone: (socket, status line, next_event)."""
+    sock = socket.create_connection((phone.addr, phone.port), timeout=5)
+    cookie = f"Cookie: monitorapp_device={phone.token}\r\n" if phone.token else ""
+    sock.sendall(f"GET /api/events HTTP/1.1\r\nHost: {phone.host}\r\n{cookie}{extra}\r\n".encode())
+    stream = sock.makefile("rb")
+    status = stream.readline()
+    while stream.readline().strip():
+        pass
+
+    def next_event() -> tuple[str, object]:
+        event = data = ""
+        while True:
+            raw = stream.readline()
+            if not raw:
+                raise EOFError("the server closed the event stream")
+            line = raw.decode().rstrip("\n")
+            if line.startswith("event: "):
+                event = line[7:]
+            elif line.startswith("data: "):
+                data = line[6:]
+            elif line == "" and event:
+                return event, json.loads(data)
+
+    return sock, status, next_event
+
+
+def closed_soon(next_event, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            next_event()
+        except (EOFError, OSError):
+            return True
+    return False
+
+
+def refused(port: int) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return True
+    return False
+
+
+# =====================================================================================
+# off by default
+# =====================================================================================
+def test_phone_access_is_off_by_default_and_listens_nowhere(eng, addresses):
+    app = App(eng)
+    srv = start_local(app)
+    try:
+        port = srv.server_address[1]
+        status, data = local_json(port, "GET", "/api/remote")
+        assert status == 200 and data == {
+            "enabled": False, "listening": False, "port": 8676, "error": "",
+            "addresses": [{"kind": "lan", "address": "192.168.1.20", "url": "http://192.168.1.20:8676/"},
+                          {"kind": "tailscale", "address": "100.101.102.103", "url": "http://100.101.102.103:8676/"}],
+            "devices": [], "pairing": {"active": False, "expires_at": None}}
+        app.remote.apply()
+        assert app.remote._server is None and app.remote.local_port == port
+        assert (DEFAULT_SETTINGS["remote_access"], DEFAULT_SETTINGS["remote_port"]) == (False, 8676)
+        # A new port while it is off: the status follows, nothing is bound.
+        q = eng.bus.subscribe()
+        new_port = closed_port()
+        assert local_json(port, "PUT", "/api/settings", {"remote_port": new_port})[0] == 200
+        remote_events = [d for e, d in [q.get(timeout=1) for _ in range(q.qsize())] if e == "remote"]
+        assert [(d["port"], d["listening"]) for d in remote_events] == [(new_port, False)]
+        assert app.remote._server is None and refused(new_port)
+    finally:
+        stop_server(srv)
+
+
+def test_local_addresses_are_lan_first_then_tailscale(monkeypatch):
+    monkeypatch.setattr(remote_mod, "_candidate_ips", lambda: [
+        "100.101.102.103", "8.8.8.8", "127.0.0.1", "127.0.1.1", "169.254.10.1", "192.168.1.20", "10.0.0.5",
+        "172.20.1.2", "192.168.1.20", "172.32.0.1", "100.128.0.1", "not an ip"])
+    assert local_addresses(9000) == [
+        {"kind": "lan", "address": "192.168.1.20", "url": "http://192.168.1.20:9000/"},
+        {"kind": "lan", "address": "10.0.0.5", "url": "http://10.0.0.5:9000/"},
+        {"kind": "lan", "address": "172.20.1.2", "url": "http://172.20.1.2:9000/"},
+        {"kind": "tailscale", "address": "100.101.102.103", "url": "http://100.101.102.103:9000/"}]
+    monkeypatch.undo()
+    for entry in local_addresses(9000):  # the real thing: never sends anything, never fails
+        assert entry["kind"] in ("lan", "tailscale")
+
+
+# =====================================================================================
+# an unpaired phone
+# =====================================================================================
+def test_an_unpaired_phone_gets_the_ui_but_no_api_even_from_127_0_0_1(pc):
+    add(pc.eng, "a")
+    phone = Phone(pc.port)  # 127.0.0.1, but through the phone listener: remote all the same
+    for path in ("/", "/index.html", "/pair?code=ABCD2345", "/tasks"):
+        status, headers, body = phone.call("GET", path)
+        assert status == 200 and body.lstrip().lower().startswith(b"<!doctype html")
+        assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    assert phone.call("GET", "/js/app.js")[0] == 200
+    assert phone.call("GET", "/manifest.json")[0] == 200
+    status, data = phone.json("GET", "/api/ping", app_header=False)
+    assert status == 200 and data["app"] == "MonitorApp"
+    for path in ("/api/bootstrap", "/api/tasks", "/api/settings", "/api/remote", "/api/logs", "/api/alerts",
+                 "/api/meta", "/api/nope"):
+        status, headers, body = phone.call("GET", path)
+        assert (status, json.loads(body)) == (401, NOT_PAIRED), path
+        assert headers["cache-control"] == "no-store"
+    for method, path in (("POST", "/api/tasks"), ("PUT", "/api/settings"), ("POST", "/api/shutdown"),
+                         ("DELETE", "/api/alerts"), ("POST", "/api/remote/pairing")):
+        assert phone.json(method, path, {"type": "dummy_test", "config": {"url": "b"}}) == (401, NOT_PAIRED)
+    assert [t["target"] for t in pc.eng.list_tasks()] == ["a"] and pc.shutdowns == []
+    phone.token = "not-a-real-token"
+    assert phone.json("GET", "/api/bootstrap") == (401, NOT_PAIRED)
+    sock, status_line, _ = open_stream(phone)
+    sock.close()
+    assert status_line.startswith(b"HTTP/1.1 401")
+
+
+def test_the_phone_listener_does_not_check_the_host_but_the_dashboard_does(pc):
+    phone = paired(pc)
+    phone.host = f"my-pc.tail1234.ts.net:{pc.port}"  # Tailscale MagicDNS name
+    assert phone.call("GET", "/")[0] == 200
+    assert phone.json("POST", "/api/tasks", {"type": "dummy_test", "config": {"url": "a"}})[0] == 200
+    status, _, body = call(pc.local, "GET", "/api/bootstrap", headers={"Host": f"my-pc.tail1234.ts.net:{pc.local}"})
+    assert status == 403 and body == b"Forbidden host"
+
+
+# =====================================================================================
+# pairing
+# =====================================================================================
+def test_pairing_a_phone(pc, data_dir):
+    q = pc.eng.bus.subscribe()
+    status, started = local_json(pc.local, "POST", "/api/remote/pairing")
+    assert status == 200 and set(started) == {"code", "expires_at", "urls"}
+    code = started["code"]
+    assert len(code) == 8 and set(code) <= set("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    assert abs(started["expires_at"] - (time.time() * 1000 + 600_000)) < 5000
+    assert started["urls"] == [f"http://192.168.1.20:{pc.port}/pair?code={code}",
+                               f"http://100.101.102.103:{pc.port}/pair?code={code}"]
+    status, data = local_json(pc.local, "GET", "/api/remote")
+    assert data["pairing"] == {"active": True, "expires_at": started["expires_at"]}
+    # The code is shown on the PC only: never in a status, the bootstrap, the logs or an event.
+    for path in ("/api/remote", "/api/bootstrap", "/api/logs"):
+        assert code.encode() not in call(pc.local, "GET", path)[2]
+    phone = Phone(pc.port)
+    # Typed on the phone: any case, with spaces or a dash, O/I/L for 0/1.
+    typed = f" {code[:4].lower()} - {code[4:].lower()} ".replace("0", "o").replace("1", "l")
+    status, headers, body = phone.pair(typed, "  Pixel\t7  ")
+    assert status == 200 and body == {"ok": True, "device": {"id": body["device"]["id"], "name": "Pixel 7"}}
+    cookie = headers["set-cookie"]
+    assert cookie == f"monitorapp_device={phone.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={COOKIE_MAX_AGE}"
+    assert COOKIE_MAX_AGE == 34_560_000 and "secure" not in cookie.lower() and len(phone.token) >= 43
+    saved = json.loads((data_dir / "devices.json").read_text("utf-8"))
+    assert [set(d) for d in saved] == [{"id", "name", "token_hash", "created_at", "last_seen", "last_ip"}]
+    assert saved[0]["token_hash"] == hashlib.sha256(phone.token.encode()).hexdigest()
+    assert saved[0]["last_ip"] == "127.0.0.1" and phone.token not in json.dumps(saved)
+    assert "Paired a new phone: 'Pixel 7' (127.0.0.1)" in task_logs(pc.eng)
+    # The phone is in.
+    status, boot = phone.json("GET", "/api/bootstrap")
+    assert status == 200 and boot["client"] == {"remote": True, "device": body["device"]}
+    assert boot["remote"]["devices"][0]["current"] is True and boot["remote"]["listening"] is True
+    assert local_json(pc.local, "GET", "/api/bootstrap")[1]["remote"]["devices"][0]["current"] is False
+    assert all(code not in json.dumps(data) for _, data in [q.get(timeout=1) for _ in range(q.qsize())])
+    # Single use: the code is gone.
+    assert local_json(pc.local, "GET", "/api/remote")[1]["pairing"] == {"active": False, "expires_at": None}
+    assert Phone(pc.port).pair(code)[0::2] == (403, WRONG)
+
+
+def test_five_wrong_codes_cancel_the_pairing(pc):
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    phone = Phone(pc.port)
+    wrong = "".join("A" if c != "A" else "B" for c in code)
+    for _ in range(4):
+        assert phone.pair(wrong)[0::2] == (403, WRONG)
+    assert local_json(pc.local, "GET", "/api/remote")[1]["pairing"]["active"] is True
+    assert phone.pair("")[0::2] == (403, WRONG)  # the fifth
+    assert local_json(pc.local, "GET", "/api/remote")[1]["pairing"]["active"] is False
+    assert phone.pair(code)[0::2] == (403, WRONG)  # too late: it was cancelled
+    logs = task_logs(pc.eng, level="warning")
+    assert "Wrong pairing code from 127.0.0.1 (4 tries left)" in logs
+    assert "Wrong pairing code from 127.0.0.1 (1 try left)" in logs
+    assert any(m.startswith("Pairing cancelled after 5 wrong codes") for m in logs)
+    assert local_json(pc.local, "GET", "/api/remote")[1]["devices"] == []
+
+
+def test_a_pairing_code_expires_after_ten_minutes(pc, monkeypatch):
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    monkeypatch.setattr(remote_mod, "now_ms", lambda: int(time.time() * 1000) + 600_001)
+    assert Phone(pc.port).pair(code)[0::2] == (403, WRONG)
+    monkeypatch.undo()
+    # The timer ends it on time too, and tells every open dashboard.
+    monkeypatch.setattr(remote_mod, "PAIRING_TTL_S", 0.2)
+    q = pc.eng.bus.subscribe()
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    wait_for(lambda: "The pairing code expired. Start again on the PC to pair a phone." in task_logs(pc.eng))
+    events = [q.get(timeout=1) for _ in range(q.qsize())]
+    assert [d["pairing"]["active"] for e, d in events if e == "remote"] == [True, False]
+    assert Phone(pc.port).pair(code)[0::2] == (403, WRONG)
+
+
+def test_a_new_code_replaces_the_old_one_and_the_pc_can_cancel_it(pc):
+    first = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    second = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    assert Phone(pc.port).pair(first)[0::2] == (403, WRONG)
+    assert local_json(pc.local, "DELETE", "/api/remote/pairing") == (200, {"ok": True})
+    assert Phone(pc.port).pair(second)[0::2] == (403, WRONG)
+    assert "Pairing cancelled" in task_logs(pc.eng)
+    third = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    assert Phone(pc.port).pair(third)[0] == 200
+
+
+def test_pairing_needs_the_app_header_and_the_pages_own_origin(pc):
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    phone = Phone(pc.port)
+    body = {"code": code, "name": "x"}
+    assert phone.json("POST", "/api/pair", body, app_header=False)[0] == 403
+    assert phone.json("POST", "/api/pair", body, origin=False)[0] == 403
+    assert phone.json("POST", "/api/pair", body, extra={"Origin": "http://evil.test"})[0] == 403
+    assert local_json(pc.local, "POST", "/api/pair", body)[0] == 403  # the PC doesn't pair with itself
+    assert phone.pair(code)[0] == 200  # none of that used the code up
+
+
+# =====================================================================================
+# what a paired phone may do
+# =====================================================================================
+def test_a_phone_manages_tasks_and_every_change_is_logged_with_its_name(pc):
+    phone = paired(pc)
+    status, views = phone.json("POST", "/api/tasks", {"type": "dummy_test", "config": {"url": "a"}})
+    assert status == 200
+    tid = views[0]["id"]
+    assert phone.json("POST", f"/api/tasks/{tid}/start") == (200, {"ok": True})
+    wait_for(lambda: pc.eng.get_task(tid)["checks"] >= 1)
+    assert phone.json("POST", f"/api/tasks/{tid}/stop") == (200, {"ok": True})
+    assert phone.json("PUT", f"/api/tasks/{tid}", {"name": "Mine"})[1]["name"] == "Mine"
+    copy_id = phone.json("POST", f"/api/tasks/{tid}/duplicate")[1]["id"]
+    assert phone.json("POST", "/api/tasks/bulk", {"action": "start", "ids": [copy_id]})[0] == 200
+    assert phone.json("DELETE", f"/api/tasks/{tid}") == (200, {"ok": True})
+    assert phone.json("PUT", "/api/settings", {"theme": "dark", "webhook_username": "Bot"})[1]["theme"] == "dark"
+    pid = phone.json("POST", "/api/proxies", {"name": "Resi", "proxies": "1.2.3.4:80"})[1]["id"]
+    assert phone.json("DELETE", f"/api/proxies/{pid}") == (200, {"ok": True})
+    assert phone.json("DELETE", "/api/alerts") == (200, {"ok": True})
+    assert [t["name"] for t in phone.json("GET", "/api/tasks")[1]] == ["Mine (copy)"]
+    notes = [m for m in task_logs(pc.eng) if m.startswith("Phone '")]
+    assert notes == ["Phone 'Pixel 7': added Dummy · a", "Phone 'Pixel 7': started Dummy · a",
+                     "Phone 'Pixel 7': stopped Dummy · a", "Phone 'Pixel 7': edited Dummy · a",
+                     "Phone 'Pixel 7': duplicated Mine", "Phone 'Pixel 7': started 1 task",
+                     "Phone 'Pixel 7': deleted Mine", "Phone 'Pixel 7': changed settings",
+                     "Phone 'Pixel 7': added proxy list Resi", "Phone 'Pixel 7': deleted proxy list Resi",
+                     "Phone 'Pixel 7': cleared Activity"]
+    add(pc.eng, "from-the-pc")  # the PC's own changes aren't attributed to anyone
+    call(pc.local, "POST", f"/api/tasks/{copy_id}/stop", None, MUTATE)
+    assert len([m for m in task_logs(pc.eng) if m.startswith("Phone '")]) == len(notes)
+
+
+def test_some_things_can_only_be_done_on_the_pc(pc):
+    phone, other = paired(pc), paired(pc, "Galaxy")
+    other_id = phone.json("GET", "/api/remote")[1]["devices"][1]["id"]
+    assert phone.json("POST", "/api/remote/pairing") == (403, FORBIDDEN)
+    assert phone.json("DELETE", "/api/remote/pairing") == (403, FORBIDDEN)
+    assert phone.json("POST", "/api/shutdown") == (403, FORBIDDEN)
+    assert phone.json("DELETE", f"/api/remote/devices/{other_id}") == (403, FORBIDDEN)
+    assert phone.json("DELETE", "/api/remote/devices/d_missing") == (403, FORBIDDEN)
+    assert phone.json("PUT", "/api/settings", {"remote_access": False}) == (403, FORBIDDEN)
+    assert phone.json("PUT", "/api/settings", {"remote_port": pc.port + 1, "theme": "dark"}) == (403, FORBIDDEN)
+    assert pc.eng.get_settings()["theme"] == "system"
+    # Sending the current values back (a whole settings form) is fine.
+    status, settings = phone.json("PUT", "/api/settings", {"remote_access": True, "remote_port": str(pc.port),
+                                                           "theme": "dark"})
+    assert status == 200 and settings["theme"] == "dark" and settings["remote_port"] == pc.port
+    assert other.json("GET", "/api/tasks")[0] == 200 and pc.shutdowns == []
+    assert len(local_json(pc.local, "GET", "/api/remote")[1]["devices"]) == 2
+
+
+def test_a_phone_can_sign_itself_out(pc):
+    phone = paired(pc)
+    me = phone.json("GET", "/api/bootstrap")[1]["client"]["device"]["id"]
+    status, headers, body = phone.call("DELETE", f"/api/remote/devices/{me}")
+    assert (status, json.loads(body)) == (200, {"ok": True})
+    assert headers["set-cookie"] == "monitorapp_device=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+    assert phone.json("GET", "/api/tasks") == (401, NOT_PAIRED)
+    assert local_json(pc.local, "GET", "/api/remote")[1]["devices"] == []
+    assert "Phone 'Pixel 7' signed out" in task_logs(pc.eng)
+
+
+def test_removing_a_device_on_the_pc_locks_it_out_and_closes_its_event_stream(pc):
+    phone, other = paired(pc), paired(pc, "Galaxy")
+    sock, status, next_event = open_stream(phone)
+    other_sock, other_status, other_next = open_stream(other)
+    with sock, other_sock:
+        assert status.startswith(b"HTTP/1.1 200") and other_status.startswith(b"HTTP/1.1 200")
+        assert next_event()[0] == "hello" and other_next()[0] == "hello"
+        devices = local_json(pc.local, "GET", "/api/remote")[1]["devices"]
+        assert [d["name"] for d in devices] == ["Pixel 7", "Galaxy"] and not any(d["current"] for d in devices)
+        assert local_json(pc.local, "DELETE", f"/api/remote/devices/{devices[0]['id']}") == (200, {"ok": True})
+        assert closed_soon(next_event)
+        assert phone.json("GET", "/api/bootstrap") == (401, NOT_PAIRED)
+        # The other phone stays connected, and its "remote" event marks itself as current.
+        while (event := other_next())[0] != "remote":
+            pass
+        assert [(d["name"], d["current"]) for d in event[1]["devices"]] == [("Galaxy", True)]
+    assert "Removed phone 'Pixel 7'" in task_logs(pc.eng)
+    assert local_json(pc.local, "DELETE", f"/api/remote/devices/{devices[0]['id']}")[0] == 404
+    wait_for(lambda: devices[0]["id"] not in pc.app.remote._streams.values())
+
+
+def test_the_phones_event_stream_is_refused_cross_site(pc):
+    phone = paired(pc)
+    sock, status, _ = open_stream(phone, "Sec-Fetch-Site: cross-site\r\n")
+    sock.close()
+    assert status.startswith(b"HTTP/1.1 403")
+
+
+def test_a_phones_writes_need_the_header_and_the_pages_own_origin(pc):
+    phone = paired(pc)
+    task = {"type": "dummy_test", "config": {"url": "a"}}
+    assert phone.json("GET", "/api/tasks", app_header=False) == (403, {"error": "Missing X-MonitorApp header"})
+    assert phone.json("POST", "/api/tasks", task, app_header=False)[0] == 403
+    refused_origin = (403, {"error": "Cross-origin request refused"})
+    assert phone.json("POST", "/api/tasks", task, origin=False) == refused_origin
+    for origin in ("http://evil.test", "null", f"https://{phone.host}", f"http://localhost:{pc.port}",
+                   f"http://127.0.0.1:{pc.local}"):
+        assert phone.json("POST", "/api/tasks", task, extra={"Origin": origin}) == refused_origin, origin
+    assert pc.eng.list_tasks() == []
+    assert phone.json("POST", "/api/tasks", task, extra={"Origin": f"HTTP://{phone.host.upper()}"})[0] == 200
+
+
+# =====================================================================================
+# the listener's life
+# =====================================================================================
+def test_turning_phone_access_off_disconnects_phones_but_keeps_them_paired(pc):
+    phone = paired(pc)
+    server = pc.app.remote._server
+    sock, _, next_event = open_stream(phone)
+    kept = http.client.HTTPConnection("127.0.0.1", pc.port, timeout=5)  # a kept-alive connection
+    kept.request("GET", "/api/tasks", headers={"X-MonitorApp": "1", "Cookie": f"monitorapp_device={phone.token}"})
+    assert kept.getresponse().read() == b"[]"
+    with sock:
+        assert next_event()[0] == "hello"
+        status, data = local_json(pc.local, "PUT", "/api/settings", {"remote_access": False})
+        assert status == 200 and data["remote_access"] is False
+        assert closed_soon(next_event, timeout=1)
+    with pytest.raises((OSError, http.client.HTTPException)):
+        kept.request("GET", "/api/tasks", headers={"X-MonitorApp": "1"})
+        kept.getresponse().read()
+    kept.close()
+    assert refused(pc.port)
+    # Nothing left behind: no listening socket, no open connection, no thread.
+    wait_for(lambda: server._conns == set() and pc.app.remote._streams == {})
+    assert server.socket.fileno() == -1
+    assert not [t for t in threading.enumerate() if t.name == "http-remote"]
+    status, data = local_json(pc.local, "GET", "/api/remote")
+    assert (data["enabled"], data["listening"], data["error"], len(data["devices"])) == (False, False, "", 1)
+    assert "Phone access is off: phones are disconnected (they stay paired)" in task_logs(pc.eng)
+    # Back on: no need to pair again.
+    assert local_json(pc.local, "PUT", "/api/settings", {"remote_access": True})[0] == 200
+    assert phone.json("GET", "/api/tasks") == (200, [])
+
+
+def test_changing_the_port_moves_the_listener(pc):
+    phone = paired(pc)
+    new_port = closed_port()
+    q = pc.eng.bus.subscribe()
+    status, data = local_json(pc.local, "PUT", "/api/settings", {"remote_port": new_port})
+    assert status == 200 and data["remote_port"] == new_port
+    assert refused(pc.port)
+    phone.port, phone.host = new_port, f"127.0.0.1:{new_port}"
+    assert phone.json("GET", "/api/tasks") == (200, [])
+    remote_events = [d for e, d in [q.get(timeout=1) for _ in range(q.qsize())] if e == "remote"]
+    assert remote_events[-1]["port"] == new_port and remote_events[-1]["listening"] is True
+    assert remote_events[-1]["addresses"][0]["url"] == f"http://192.168.1.20:{new_port}/"
+
+
+def test_a_port_that_cannot_be_used_is_reported_and_the_dashboard_keeps_working(pc):
+    blocker = socket.socket()
+    blocker.bind(("0.0.0.0", 0))
+    blocker.listen()
+    busy = blocker.getsockname()[1]
+    try:
+        status, data = local_json(pc.local, "PUT", "/api/settings", {"remote_port": busy})
+        assert status == 200 and data["remote_port"] == busy  # saved: the status says what went wrong
+        status, data = local_json(pc.local, "GET", "/api/remote")
+        assert (data["enabled"], data["listening"]) == (True, False)
+        assert data["error"] == f"Port {busy} is already used by another program. Choose another port."
+        assert f"Phone access could not start: {data['error']}" in task_logs(pc.eng, level="warning")
+        assert refused(pc.port) and local_json(pc.local, "GET", "/api/tasks") == (200, [])
+    finally:
+        blocker.close()
+    # Turning it off and on again tries again.
+    local_json(pc.local, "PUT", "/api/settings", {"remote_access": False})
+    assert local_json(pc.local, "GET", "/api/remote")[1]["error"] == ""
+    local_json(pc.local, "PUT", "/api/settings", {"remote_access": True})
+    data = local_json(pc.local, "GET", "/api/remote")[1]
+    assert (data["listening"], data["error"]) == (True, "")
+    assert Phone(busy).json("GET", "/api/tasks") == (401, NOT_PAIRED)
+
+
+@pytest.mark.parametrize("port, message", [
+    (80, "must be a number from 1024 to 65535"), (70000, "must be a number from 1024 to 65535"),
+    ("abc", "must be a number from 1024 to 65535"), (True, "must be a number from 1024 to 65535"),
+    (None, "must be a number from 1024 to 65535"), ("local", "is the dashboard's own port")])
+def test_the_phone_port_is_validated(pc, port, message):
+    port = pc.local if port == "local" else port
+    status, data = local_json(pc.local, "PUT", "/api/settings", {"remote_port": port, "theme": "dark"})
+    assert status == 400 and message in data["error"]
+    assert pc.eng.get_settings()["remote_port"] == pc.port and pc.eng.get_settings()["theme"] == "system"
+
+
+def test_phone_access_on_the_dashboards_own_port_is_an_error_not_a_crash(eng, addresses):
+    app = App(eng)
+    srv = start_local(app)
+    try:
+        eng.update_settings({"remote_access": True, "remote_port": srv.server_address[1]})  # e.g. hand-edited
+        app.remote.apply()
+        data = app.remote.status()
+        assert data["listening"] is False and "is the dashboard's own port" in data["error"]
+        assert call(srv.server_address[1], "GET", "/api/tasks")[0] == 200
+    finally:
+        app.remote.close()
+        stop_server(srv)
+
+
+def test_concurrent_switching_leaves_one_listener_or_none(pc):
+    ports = [closed_port() for _ in range(3)]
+
+    def flip(i: int) -> None:
+        for n in range(4):
+            local_json(pc.local, "PUT", "/api/settings", {"remote_access": bool(n % 2 == 0),
+                                                          "remote_port": ports[(i + n) % 3]})
+
+    threads = [threading.Thread(target=flip, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    local_json(pc.local, "PUT", "/api/settings", {"remote_access": True, "remote_port": ports[0]})
+    status = local_json(pc.local, "GET", "/api/remote")[1]
+    assert (status["listening"], status["port"]) == (True, ports[0])
+    assert len([t for t in threading.enumerate() if t.name == "http-remote"]) == 1
+    assert not refused(ports[0]) and refused(ports[1]) and refused(ports[2])
+
+
+def test_quitting_stops_phone_access_for_good(pc):
+    pc.app.remote.close()
+    assert refused(pc.port)
+    pc.app.remote.apply()  # e.g. a settings change that arrives while quitting
+    assert refused(pc.port) and pc.app.remote.status()["listening"] is False
+
+
+# =====================================================================================
+# devices
+# =====================================================================================
+def test_devices_survive_a_restart_and_last_seen_is_saved_at_most_once_a_minute(data_dir, monkeypatch):
+    clock = [1_000_000]
+    monkeypatch.setattr(remote_mod, "now_ms", lambda: clock[0])
+    devices = Devices(Storage(data_dir))
+    device, token = devices.add("Pixel 7", "192.168.1.30")
+    clock[0] += 30_000
+    assert devices.authenticate(token, "100.101.102.200")["last_ip"] == "192.168.1.30"
+    clock[0] += 30_000
+    seen = devices.authenticate(token, "100.101.102.200")
+    assert (seen["last_seen"], seen["last_ip"]) == (clock[0], "100.101.102.200")
+    reloaded = Devices(Storage(data_dir))
+    assert reloaded.authenticate(token, "x")["id"] == device["id"]
+    assert reloaded.authenticate(token + "x", "x") is None and reloaded.authenticate("", "x") is None
+    assert [d["last_ip"] for d in reloaded.public()] == ["100.101.102.200"]
+
+
+def test_a_hand_edited_devices_or_settings_file_is_tolerated(data_dir):
+    data_dir.mkdir(parents=True)
+    (data_dir / "devices.json").write_text(json.dumps([{"id": "d_1"}, "junk", {"id": "d_2", "token_hash": "ab"}]))
+    (data_dir / "settings.json").write_text(json.dumps({"remote_access": "yes", "remote_port": "abc"}))
+    assert [d["id"] for d in Devices(Storage(data_dir)).public()] == ["d_2"]
+    settings = Storage(data_dir).load_settings()
+    assert (settings["remote_access"], settings["remote_port"]) == (False, 8676)
+
+
+def test_normalize_code():
+    assert normalize_code(" ab-cd 23\t45 ") == "ABCD2345"
+    assert normalize_code("o1il") == "0111"
+    assert normalize_code(None) == "" and normalize_code(12345678) == ""
+
+
+# =====================================================================================
+# from the network, and through the real app
+# =====================================================================================
+def _lan_ip() -> str | None:
+    ip = remote_mod._route_ip("8.8.8.8")
+    return ip if ip and not ip.startswith("127.") else None
+
+
+@pytest.mark.skipif(_lan_ip() is None, reason="this machine has no network address")
+def test_a_phone_on_the_network(pc):
+    ip = _lan_ip()
+    phone = Phone(pc.port, addr=ip)
+    assert phone.json("GET", "/api/bootstrap") == (401, NOT_PAIRED)
+    phone = paired(pc, addr=ip)
+    status, boot = phone.json("GET", "/api/bootstrap")
+    assert status == 200 and boot["client"]["remote"] is True
+    assert boot["remote"]["devices"][0]["last_ip"] == ip
+    assert f"Paired a new phone: 'Pixel 7' ({ip})" in task_logs(pc.eng)
+    # The dashboard itself is not on the network.
+    with pytest.raises(OSError):
+        socket.create_connection((ip, pc.local), timeout=1).close()
+
+
+def test_the_app_starts_phone_access_when_it_is_on_and_stops_it_at_quit(tmp_path, dummy, monkeypatch):
+    monkeypatch.setattr(app_mod, "open_app_window", lambda url, data_dir: None)
+    data, port, remote_port = tmp_path / "data", closed_port(), closed_port()
+    data.mkdir()
+    (data / "settings.json").write_text(json.dumps({"remote_access": True, "remote_port": remote_port}))
+    result: dict[str, int] = {}
+    thread = threading.Thread(target=lambda: result.setdefault("rc", app_mod.main(
+        ["--no-window", "--port", str(port), "--data-dir", str(data)])))
+    thread.start()
+    try:
+        wait_for(lambda: not refused(remote_port), timeout=10)
+        assert Phone(remote_port).json("GET", "/api/bootstrap") == (401, NOT_PAIRED)
+        assert local_json(port, "GET", "/api/remote")[1]["listening"] is True
+    finally:
+        call(port, "POST", "/api/shutdown", None, MUTATE)
+        thread.join(15)
+    assert result["rc"] == 0 and refused(remote_port)
+
+
+def test_the_remote_event_object_has_no_code_and_no_tokens(pc):
+    phone = paired(pc)
+    q: queue.Queue = pc.eng.bus.subscribe()
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    event, data = q.get(timeout=1)
+    while event != "remote":
+        event, data = q.get(timeout=1)
+    text = json.dumps(data)
+    assert code not in text and phone.token not in text and "token_hash" not in text
+    assert set(data) == {"enabled", "listening", "port", "error", "addresses", "devices", "pairing"}
+    assert set(data["devices"][0]) == {"id", "name", "created_at", "last_seen", "last_ip", "current"}

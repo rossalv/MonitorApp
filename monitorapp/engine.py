@@ -20,7 +20,7 @@ from .http import (IMPERSONATE_CHOICES, INSTALL_CURL_CFFI, HttpClient, HttpError
 from .monitors import Alert, BaseMonitor, MonitorContext, MonitorError, StopRequested, load_plugins
 from .proxies import ProxyRotator, parse_proxy, parse_proxy_list
 from .storage import DEFAULT_SETTINGS, Storage
-from .util import clamp, new_id, now_ms, truncate
+from .util import clamp, new_id, now_ms, truncate, valid_port
 
 log = logging.getLogger("monitorapp.engine")
 
@@ -399,6 +399,11 @@ class Engine:
                     new[key] = value if value in IMPERSONATE_CHOICES else default
                 elif key == "theme":
                     new[key] = value if value in ("system", "dark", "light") else default
+                elif key == "remote_port":
+                    port = valid_port(value)
+                    if port is None:
+                        raise ApiError("The phone access port must be a number from 1024 to 65535")
+                    new[key] = port
                 else:
                     new[key] = str(value or "").strip()
             if new["webhook_url"] and not new["webhook_url"].startswith(("http://", "https://")):

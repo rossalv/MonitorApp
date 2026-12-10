@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .util import read_json, write_json
+from .util import read_json, valid_port, write_json
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "webhook_url": "",
@@ -25,6 +25,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "system",              # system | dark | light
     "sound": False,                 # soft chime in the UI on every alert
     "desktop_notifications": False,
+    "remote_access": False,         # phone access: a second listener on the network for paired phones
+    "remote_port": 8676,            # its port (1024-65535, not the dashboard's own port)
 }
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -62,6 +64,9 @@ class Storage:
         merged = dict(DEFAULT_SETTINGS)
         if isinstance(data, dict):
             merged.update({k: v for k, v in data.items() if k in DEFAULT_SETTINGS})
+        # Hand-edited values must not stop phone access from starting (or start it by accident).
+        merged["remote_access"] = merged["remote_access"] is True
+        merged["remote_port"] = valid_port(merged["remote_port"]) or DEFAULT_SETTINGS["remote_port"]
         return merged
 
     # -- per-task monitor state --------------------------------------------------

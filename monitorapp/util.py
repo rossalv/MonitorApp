@@ -153,6 +153,15 @@ def clamp(value: Any, lo: float, hi: float, default: float) -> float:
     return max(lo, min(hi, v))
 
 
+def valid_port(value: Any) -> int | None:
+    """``value`` as a TCP port a user may choose (1024-65535; "8676" is fine), or None."""
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1024 <= value <= 65535 else None
+
+
 def truncate(text: str, limit: int) -> str:
     text = text or ""
     return text if len(text) <= limit else text[: max(0, limit - 1)] + "…"
