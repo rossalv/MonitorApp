@@ -1,0 +1,492 @@
+"""Shopify stores: watches the public ``/products.json`` feed for new products,
+new sizes, restocks, price changes and sell-outs.
+
+Every Shopify store publishes its catalogue at ``/products.json`` (250 products per
+page, whatever ``limit`` you ask for). Variants carry an ``available`` flag and a
+price, so changes are found by comparing each check with a saved snapshot. There
+are no stock counts in this feed, so low-stock alerts are not possible.
+"""
+
+from __future__ import annotations
+
+import html
+import re
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+from ..filters import KeywordFilter
+from ..http import NetworkError
+from ..util import host_of, now_ms
+from .base import Alert, BaseMonitor, Field, MonitorContext, MonitorError, register
+
+PAGE_SIZE = 250            # Shopify's hard cap per page
+MAX_PAGES = 100            # 25,000 products is far beyond any real store
+MAX_VARIANT_LINES = 30     # sizes listed in one alert before "… +N more"
+FIELD_LIMIT = 1024         # Discord's limit for one embed field value
+FORGET_MISSING_AFTER_MS = 30 * 24 * 3600 * 1000
+DEFAULT_ENDPOINT = "/products.json"
+
+# Which toggle turns each alert kind on or off.
+ALERT_TOGGLES = {
+    "new": "alert_new",
+    "new_variant": "alert_variant",
+    "restock": "alert_restock",
+    "price": "alert_price",
+    "sold_out": "alert_soldout",
+}
+
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_HOST_RE = re.compile(rf"^(?:(?:{_LABEL}\.)+(?:[a-z]{{2,63}}|xn--[a-z0-9-]{{1,59}})"
+                      r"|localhost|\d{1,3}(?:\.\d{1,3}){3})$")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def normalize_store_url(raw: str) -> str:
+    """Reduce any link on a store (``kith.com``, ``https://www.x.com/products.json?limit=1140``,
+    ``x.com/collections/y``) to ``scheme://host``. Raises ValueError for anything else."""
+    typed = (raw or "").strip()
+    text = typed.lstrip("/")
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", text, re.IGNORECASE):
+        text = f"https://{text}"
+    problem = f"“{typed}” doesn't look like a store address. Paste a link like kith.com or https://kith.com"
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+        host = (parts.hostname or "").encode("idna").decode("ascii").lower()
+    except (ValueError, UnicodeError):
+        raise ValueError(problem) from None
+    scheme = parts.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
+        raise ValueError(f"Store links must start with http:// or https:// (got “{typed}”)")
+    if not _HOST_RE.match(host):
+        raise ValueError(problem)
+    if port and port != _DEFAULT_PORTS[scheme]:
+        host = f"{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+def normalize_endpoint(raw: str) -> str:
+    """Turn what the user typed into a feed path such as ``/collections/new/products.json``.
+
+    Accepts a full link to the feed, a path with or without the leading slash, or a
+    collection path without ``/products.json``. Paging parameters are dropped because
+    the monitor adds its own."""
+    text = (raw or "").strip()
+    if not text:
+        return DEFAULT_ENDPOINT
+    if "://" in text:
+        parts = urlsplit(text)
+    else:
+        first, slash, rest = text.lstrip("/").partition("/")
+        if not text.startswith("/") and slash and "." in first:
+            text = f"/{rest}"  # "kith.com/collections/x/products.json": drop the domain
+        parts = urlsplit("/" + text.lstrip("/"))
+    path = parts.path or "/"
+    if not path.endswith(".json"):
+        path = path.rstrip("/") + DEFAULT_ENDPOINT
+    if not path.endswith("/products.json"):
+        raise ValueError("The product feed must end in products.json, "
+                         "e.g. /collections/new-arrivals/products.json")
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                       if k not in ("limit", "page", "_")])
+    return f"{path}?{query}" if query else path
+
+
+@register
+class ShopifyMonitor(BaseMonitor):
+    type_id = "shopify"
+    name = "Shopify"
+    description = "New products, sizes and restocks on any Shopify store"
+    color = "#95BF47"
+    icon = "bag"
+    order = 10
+    default_delay_ms = 30_000
+    min_delay_ms = 1_000
+    fields = [
+        Field("url", "Store URL", kind="url", required=True, multi=True, placeholder="kith.com",
+              help="Any link from the store works: only its address is used. "
+                   "Put several stores on separate lines to add one task for each."),
+        Field("keywords", "Keywords", kind="keywords", placeholder="+dunk, -kids, jordan|yeezy",
+              help="Leave empty to watch every product. Separate terms with commas: +word (or just word) "
+                   "must appear, -word must not, a|b means either. Matches the title, brand, type and tags."),
+        Field("alert_new", "New products", kind="toggle", default=True),
+        Field("alert_variant", "New sizes/variants", kind="toggle", default=True),
+        Field("alert_restock", "Restocks", kind="toggle", default=True),
+        Field("alert_price", "Price changes", kind="toggle", default=False),
+        Field("alert_soldout", "Sold out", kind="toggle", default=False),
+        Field("endpoint", "Product feed", default=DEFAULT_ENDPOINT, placeholder=DEFAULT_ENDPOINT, advanced=True,
+              help="Watch a single collection instead of the whole store, "
+                   "e.g. /collections/new-arrivals/products.json"),
+        Field("ping", "Ping on keyword match", placeholder="<@&ROLE_ID> or @everyone", advanced=True,
+              help="Sent with alerts for products that match your + keywords. "
+                   "To ping on every alert, use the ping in Settings instead."),
+        Field("atc_links", "Add-to-cart links", kind="toggle", default=True, advanced=True,
+              help="Each available size in an alert links straight to the cart."),
+        Field("max_alerts", "Max alerts per check", kind="number", default=25, min=1, max=100, advanced=True,
+              help="Stops a big restock from flooding your channel. Anything over the limit is noted in the log."),
+        Field("full_scan_every", "Full scan every N checks", kind="number", default=1, min=1, max=50,
+              advanced=True,
+              help="1 loads every page on every check. Higher numbers load only the first page "
+                   "(250 products) in between, which is faster and less likely to be rate limited; "
+                   "the rest of the store is checked on the full scans."),
+        Field("page_delay_ms", "Pause between pages (ms)", kind="number", default=1000, min=0, max=10_000,
+              advanced=True,
+              help="Big stores have several pages of products. Pausing between them avoids rate limits."),
+        Field("cache_buster", "Bypass the store's cache", kind="toggle", default=False, advanced=True,
+              help="Asks for fresh data on every request. Can catch changes a little sooner, "
+                   "but makes rate limits (HTTP 429) much more likely."),
+    ]
+
+    # --- class-level hooks -----------------------------------------------------------
+    @classmethod
+    def validate(cls, config: dict) -> dict:
+        out = super().validate(config)
+        out["url"] = normalize_store_url(out["url"])
+        out["endpoint"] = normalize_endpoint(out["endpoint"])
+        for key in ("max_alerts", "full_scan_every", "page_delay_ms"):
+            out[key] = int(out[key])
+        return out
+
+    @classmethod
+    def target_label(cls, config: dict) -> str:
+        url = str(config.get("url") or "")
+        try:
+            return host_of(normalize_store_url(url))
+        except ValueError:
+            return url
+
+    # --- running ---------------------------------------------------------------------
+    def __init__(self, ctx: MonitorContext):
+        super().__init__(ctx)
+        # Fall back to field defaults so tasks saved by older versions keep working.
+        self.opts = {f.key: self.config.get(f.key, f.default) for f in self.fields}
+        self.base = self.opts["url"]
+        self.host = host_of(self.base)
+        self.keywords = KeywordFilter.parse(self.opts["keywords"])
+        # The ping is for keyword hits; with no + keywords there is nothing to hit.
+        self.ping = (self.opts["ping"] or "").strip() if self.keywords.positive else ""
+        self._name_looked_up = False
+        self._quick_checks_left = 0   # page-1-only checks before the next full scan
+        self._empty_feed_warned = False
+        self._page_cap_warned = False
+
+    @property
+    def store_name(self) -> str:
+        return self.state.get("name") or self.host
+
+    def setup(self) -> None:
+        if (self.opts["ping"] or "").strip() and not self.keywords.positive:
+            self.log("The keyword ping is only sent for products matching a + keyword, and this task "
+                     "has none. Add keywords, or set a ping for every alert in Settings.", "warning")
+
+    def check(self) -> None:
+        if "name" not in self.state and not self._name_looked_up:
+            self._look_up_store_name()
+
+        full_scan = not self.state.get("seeded") or self._quick_checks_left <= 0
+        products, complete = self._fetch_products(full_scan)
+        if full_scan:
+            self._quick_checks_left = self.opts["full_scan_every"] - 1
+        else:
+            self._quick_checks_left -= 1
+
+        known: dict = self.state.setdefault("products", {})
+        if not products and known:
+            self._skip_empty_feed(len(known))
+            return
+        if self._empty_feed_warned:
+            self._empty_feed_warned = False
+            self.log(f"{self.store_name} is listing products again")
+
+        if not self.state.get("seeded"):
+            self._seed(products)
+            return
+
+        alerts = self._diff(products, known, complete)
+        self._send(alerts)
+        self.ctx.save_state()
+        self._show_status()
+
+    # --- store name ------------------------------------------------------------------
+    def _look_up_store_name(self) -> None:
+        """Read the shop's display name from /meta.json, once per run. It is saved in the
+        task's state so restarts don't ask again; if it fails, the domain is shown and the
+        next start tries again."""
+        self._name_looked_up = True
+        try:
+            resp = self.http.get(f"{self.base}/meta.json")
+            name = resp.json().get("name") if resp.status == 200 else None
+        except (NetworkError, ValueError, AttributeError):
+            name = None
+        name = html.unescape(str(name or "")).strip()
+        if name:
+            self.state["name"] = name
+            self.ctx.save_state()
+            self.log(f"Store name: {name}")
+        else:
+            self.log(f"Couldn't read the store name from {self.host}/meta.json, showing the domain instead")
+
+    # --- fetching --------------------------------------------------------------------
+    def _fetch_products(self, full_scan: bool) -> tuple[dict[str, dict], bool]:
+        """Load the product feed page by page, merged by product id.
+
+        A quick check (``full_scan=False``) loads only page 1. Returns the products and
+        whether the whole catalogue was read (the last page loaded was not full)."""
+        products: dict[str, dict] = {}
+        last_page = MAX_PAGES if full_scan else 1
+        for page in range(1, last_page + 1):
+            if page > 1:
+                self.ctx.sleep(self.opts["page_delay_ms"] / 1000)
+            batch = self._fetch_page(page)
+            for product in batch:
+                if isinstance(product, dict) and product.get("id") is not None:
+                    products[str(product["id"])] = product
+            if len(batch) < PAGE_SIZE:
+                return products, True
+        if full_scan and not self._page_cap_warned:
+            self._page_cap_warned = True
+            self.log(f"Stopped after {MAX_PAGES} pages ({len(products):,} products): "
+                     "products beyond that are not watched", "warning")
+        return products, False
+
+    def _fetch_page(self, page: int) -> list:
+        params: dict = {"limit": PAGE_SIZE, "page": page}
+        if self.opts["cache_buster"]:
+            params["_"] = now_ms()
+        endpoint = self.opts["endpoint"]
+        resp = self.http.get(self.base + endpoint, params=params)
+        if urlsplit(resp.url).path.rstrip("/").endswith("/password"):
+            raise MonitorError(f"{self.store_name} is password protected right now (it redirects to its "
+                               "password page). Alerts start once the store opens.")
+        if resp.status == 404:
+            raise MonitorError(f"{self.host}{urlsplit(endpoint).path} returned 404 — this isn't a Shopify "
+                               "store, or its product feed is disabled")
+        resp.raise_for_status()  # 429/430 become RateLimited: the engine backs off or rotates proxy
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        batch = data.get("products") if isinstance(data, dict) else None
+        if not isinstance(batch, list):
+            raise MonitorError(f"{self.host} sent a web page instead of product data. The store may be "
+                               "password protected or showing a bot check; try proxies or a longer delay.")
+        return batch
+
+    # --- comparing ------------------------------------------------------------------
+    def _skip_empty_feed(self, known_count: int) -> None:
+        """A store that suddenly lists nothing is down or blocking us: keep the saved
+        products instead of treating the whole catalogue as new later."""
+        self.ctx.set_status(f"{self.store_name} returned no products, skipping (store down or blocking?)")
+        if not self._empty_feed_warned:
+            self._empty_feed_warned = True
+            self.log(f"{self.store_name} returned 0 products but had {known_count:,} before. Skipping "
+                     "these checks until products are back (store down or blocking us?)", "warning")
+
+    def _seed(self, products: dict[str, dict]) -> None:
+        """First check: remember the catalogue without alerting."""
+        now = now_ms()
+        self.state["products"] = {pid: _snapshot(p, now) for pid, p in products.items()}
+        self.state["seeded"] = True
+        self.ctx.save_state()
+        if products:
+            self.log(f"Seeded {_plural(len(products), 'product')} — watching for changes")
+        else:
+            self.log(f"{self.store_name} has no products listed yet — anything that appears will be alerted")
+        self._show_status()
+
+    def _diff(self, products: dict[str, dict], known: dict, complete: bool) -> list[Alert]:
+        """Compare fetched products with the saved snapshots, update the snapshots and
+        return the alerts to send."""
+        now = now_ms()
+        alerts: list[Alert] = []
+        for pid, product in products.items():
+            changes = [(kind, details) for kind, details in _changes(known.get(pid), product)
+                       if self.opts[ALERT_TOGGLES[kind]]]
+            if changes and self.keywords.matches(*_haystack(product)):
+                alerts.extend(self._build_alert(kind, product, details) for kind, details in changes)
+            known[pid] = _snapshot(product, now)
+        if complete:
+            # Keep products that dropped out of the feed for a while, so a product that is
+            # unpublished and republished (or skipped by a shifting page) is not "new" again.
+            for pid in [pid for pid in known if pid not in products]:
+                missing_since = known[pid].setdefault("missing_since", now)
+                if now - missing_since > FORGET_MISSING_AFTER_MS:
+                    del known[pid]
+        return alerts
+
+    def _send(self, alerts: list[Alert]) -> None:
+        limit = self.opts["max_alerts"]
+        for alert in alerts[:limit]:
+            self.alert(alert)
+        if len(alerts) > limit:
+            skipped = len(alerts) - limit
+            self.log(f"{len(alerts)} changes found in one check: sent the first {limit} and skipped "
+                     f"{skipped}. Raise “Max alerts per check” to see more.", "warning")
+
+    def _show_status(self) -> None:
+        listed = sum(1 for snap in self.state.get("products", {}).values() if "missing_since" not in snap)
+        self.ctx.set_status(f"Watching {_plural(listed, 'product')} on {self.store_name}")
+
+    # --- alerts ----------------------------------------------------------------------
+    def _build_alert(self, kind: str, product: dict, details: list) -> Alert:
+        variants = _variants(product)
+        available = [v for v in variants if v.get("available")]
+        url = f"{self.base}/products/{product.get('handle') or ''}"
+        alert = Alert(kind=kind, title=product.get("title") or "Untitled", url=url,
+                      image=_product_image(product), price=_price_range(variants), store=self.store_name,
+                      key=f"{product['id']}:{kind}", content=self.ping)
+        alert.add_field("Stock", f"{len(available)}/{len(variants)} variants available")
+        alert.add_field("Brand", str(product.get("vendor") or "")[:FIELD_LIMIT])
+        if kind == "price":
+            lines = [f"{_variant_name(v)}: ~~{_money(old)}~~ -> **{_money(_price(v.get('price')))}**"
+                     for v, old in details]
+            _add_line_fields(alert, "Price Changes", _cap_lines(lines))
+        elif kind == "new":
+            heading = "Available" if available else "Sizes (all sold out)"
+            _add_line_fields(alert, heading, self._variant_lines(available or variants))
+        elif kind in ("new_variant", "restock"):
+            heading = "Added" if kind == "new_variant" else "Restocked"
+            _add_line_fields(alert, heading, self._variant_lines(details))
+        skus = sorted({str(v["sku"]) for v in variants if v.get("sku")})
+        if 1 <= len(skus) <= 3:
+            alert.add_field("SKU", ", ".join(skus)[:FIELD_LIMIT])
+        alert.add_link("Product", url)
+        alert.add_link("Cart", f"{self.base}/cart")
+        alert.add_link("Checkout", f"{self.base}/checkout")
+        return alert
+
+    def _variant_lines(self, variants: list[dict]) -> list[str]:
+        """One line per size: an add-to-cart link when available, struck "OOS" when not."""
+        lines = []
+        for v in variants:
+            name = _variant_name(v)
+            if not v.get("available"):
+                lines.append(f"{name} ~~OOS~~")
+            elif self.opts["atc_links"]:
+                lines.append(f"[{name}]({self.base}/cart/{v['id']}:1)")
+            else:
+                lines.append(name)
+        return _cap_lines(lines)
+
+
+# --- helpers (pure functions on products.json data) -----------------------------------
+def _variants(product: dict) -> list[dict]:
+    return [v for v in product.get("variants") or [] if isinstance(v, dict) and v.get("id") is not None]
+
+
+def _variant_name(variant: dict) -> str:
+    name = str(variant.get("title") or variant.get("option1") or variant.get("id"))
+    return "One Size" if name == "Default Title" else name
+
+
+def _price(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _money(value: float | None) -> str:
+    return "?" if value is None else f"${value:,.2f}"
+
+
+def _price_range(variants: list[dict]) -> str:
+    prices = sorted({p for p in (_price(v.get("price")) for v in variants) if p is not None})
+    if not prices:
+        return ""
+    if len(prices) == 1:
+        return _money(prices[0])
+    return f"{_money(prices[0])} – {_money(prices[-1])}"
+
+
+def _product_image(product: dict) -> str:
+    images = product.get("images") or []
+    if images and isinstance(images[0], dict) and images[0].get("src"):
+        return str(images[0]["src"])
+    for v in _variants(product):
+        featured = v.get("featured_image")
+        if isinstance(featured, dict) and featured.get("src"):
+            return str(featured["src"])
+    return ""
+
+
+def _haystack(product: dict) -> list[str]:
+    """The text keywords are matched against."""
+    tags = product.get("tags") or ""
+    if isinstance(tags, list):
+        tags = " ".join(str(t) for t in tags)
+    return [str(product.get(k) or "") for k in ("title", "handle", "vendor", "product_type")] + [str(tags)]
+
+
+def _snapshot(product: dict, now: int) -> dict:
+    """What is saved per product between checks."""
+    return {
+        "title": product.get("title") or "",
+        "handle": product.get("handle") or "",
+        "vendor": product.get("vendor") or "",
+        "image": _product_image(product),
+        "variants": {
+            str(v["id"]): {"title": _variant_name(v), "available": bool(v.get("available")),
+                           "price": _price(v.get("price"))}
+            for v in _variants(product)
+        },
+        "last_seen_ms": now,
+    }
+
+
+def _changes(old: dict | None, product: dict) -> list[tuple[str, list]]:
+    """What changed since the saved snapshot, as ``[(alert kind, details)]``.
+
+    ``details`` is the list of variants for new_variant / restock, and
+    ``[(variant, old price)]`` for price. A product can have several changes at once."""
+    if old is None:
+        return [("new", [])]
+    before = old.get("variants") or {}
+    variants = _variants(product)
+    added, restocked, repriced = [], [], []
+    for v in variants:
+        prev = before.get(str(v["id"]))
+        if prev is None:
+            added.append(v)
+            continue
+        if v.get("available") and not prev.get("available"):
+            restocked.append(v)
+        old_price, new_price = prev.get("price"), _price(v.get("price"))
+        # Compared as numbers, so "150.0" vs "150.00" is not a change.
+        if old_price is not None and new_price is not None and abs(new_price - old_price) >= 0.005:
+            repriced.append((v, old_price))
+    changes: list[tuple[str, list]] = []
+    if added:
+        changes.append(("new_variant", added))
+    if restocked:
+        changes.append(("restock", restocked))
+    if repriced:
+        changes.append(("price", repriced))
+    was_available = any(snap.get("available") for snap in before.values())
+    if was_available and not any(v.get("available") for v in variants):
+        changes.append(("sold_out", []))
+    return changes
+
+
+def _cap_lines(lines: list[str]) -> list[str]:
+    if len(lines) <= MAX_VARIANT_LINES:
+        return lines
+    return lines[:MAX_VARIANT_LINES] + [f"… +{len(lines) - MAX_VARIANT_LINES} more"]
+
+
+def _add_line_fields(alert: Alert, name: str, lines: list[str]) -> None:
+    """Add lines as one field, continuing into more fields when they pass Discord's
+    1024-character limit. Continuations are named with a zero-width space because
+    Discord rejects empty field names."""
+    chunk = ""
+    for line in lines:
+        line = line[:FIELD_LIMIT]
+        if chunk and len(chunk) + 1 + len(line) > FIELD_LIMIT:
+            alert.add_field(name, chunk, inline=False)
+            name, chunk = "​", ""
+        chunk = f"{chunk}\n{line}" if chunk else line
+    if chunk:
+        alert.add_field(name, chunk, inline=False)
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count:,} {word}{'' if count == 1 else 's'}"

@@ -79,7 +79,7 @@ def serve(routes: dict[str, Route] | Callable[[BaseHTTPRequestHandler], tuple[in
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     srv.hits = []  # type: ignore[attr-defined]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     t.start()
     try:
         base = f"http://127.0.0.1:{srv.server_address[1]}"
