@@ -5,7 +5,7 @@ import { alertKey, store } from '../store.js';
 import {
   confirmDialog, debounce, emptyState, h, pageHeader, relTime, replaceContent, setTip, toast, typeBadge, withBusy,
 } from '../ui.js';
-import { fmtNumber, intToHex, plural, safeColor, safeImageUrl, safeUrl } from '../format.js';
+import { fmtNumber, intToHex, plural, safeColor, safeUrl, thumbnailUrl } from '../format.js';
 import { icon } from '../icons.js';
 import { art } from '../art.js';
 
@@ -210,7 +210,7 @@ function alertCard(alert) {
   const customColor = kind === 'other' ? intToHex(alert.color) : '';
 
   const thumb = h('div', { class: 'alert-thumb' });
-  const image = safeImageUrl(alert.image);
+  const image = thumbnailUrl(alert.image);
   const placeholder = () => thumb.replaceChildren(h('span', { class: 'thumb-placeholder', style: { '--c': safeColor(type.color) } }, icon('image', { size: 22 })));
   if (image) {
     const img = h('img', { src: image, alt: '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });

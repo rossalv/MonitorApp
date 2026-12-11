@@ -95,6 +95,25 @@ export function safeImageUrl(url) {
   return /^(https?:\/\/|data:image\/)/i.test(text) ? text : '';
 }
 
+/**
+ * A small version of a product photo for a thumbnail. Shopify serves full-size photos (often
+ * 2000px or more) unless asked for a width, which made long Activity lists heavy to scroll.
+ * Other hosts are left alone.
+ */
+export function thumbnailUrl(url, width = 240) {
+  const safe = safeImageUrl(url);
+  if (!safe || safe.startsWith('data:')) return safe;
+  try {
+    const u = new URL(safe);
+    const shopify = u.hostname === 'cdn.shopify.com' || u.pathname.startsWith('/cdn/shop/');
+    if (!shopify || u.searchParams.has('width')) return safe;
+    u.searchParams.set('width', String(width));
+    return u.toString();
+  } catch {
+    return safe;
+  }
+}
+
 /** "#95BF47" passes; anything else falls back to the accent. */
 export function safeColor(color, fallback = '#6d5efc') {
   return /^#[0-9a-f]{3,8}$/i.test(String(color || '')) ? color : fallback;

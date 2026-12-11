@@ -324,9 +324,16 @@ kbd {
   font-weight: 600;
   white-space: nowrap;
 }
-.pill-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.pill-dot { position: relative; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
 .pill-running { background: var(--green-soft); color: var(--green-text); }
-.pill-running .pill-dot { animation: pulse-ring 2s var(--ease) infinite; }
+.pill-running .pill-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  animation: pulse-ring 2s var(--ease) infinite;
+}
 .pill-starting, .pill-stopping { background: var(--amber-soft); color: var(--amber-text); }
 .pill-starting .pill-dot, .pill-stopping .pill-dot { animation: pulse-soft 1s ease-in-out infinite; }
 .pill-error { background: var(--red-soft); color: var(--red-text); }
