@@ -360,6 +360,8 @@ def _run(args: argparse.Namespace, data_dir: Path) -> int:
                 engine.shutdown()
 
     def _restart() -> None:
+        if stop_event.is_set():  # Quit came first: the new version starts next time
+            return
         restart.set()
         stop_event.set()
         _close_webview()

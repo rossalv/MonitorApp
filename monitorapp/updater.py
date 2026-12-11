@@ -839,11 +839,14 @@ class Updater:
         return self._closed
 
     def close(self, wait: float = 60.0) -> None:
-        """At quit: stop checking, and let an install that is changing files finish."""
-        self._closed = True
+        """At quit: stop checking, don't start installing, and let an install that is
+        already changing files finish."""
+        with self._lock:
+            self._closed = True
+            installing = self._install["state"] == "installing"
         self._wake.set()
         worker = self._worker
-        if worker is not None and worker.is_alive() and self._install["state"] == "installing":
+        if installing and worker is not None and worker.is_alive():
             worker.join(wait)
 
     # -- skipping and results ------------------------------------------------------------
@@ -923,7 +926,11 @@ class Updater:
             zip_path = download(tag, self.updates_dir, self._progress)
             self._set_install("verifying")
             bundle = check_zip(zip_path, version)
-            self._set_install("installing")
+            with self._lock:  # close() looks at the state under this lock too
+                if self._closed:
+                    raise UpdateError("MonitorApp was closed")
+                self._install = {"state": "installing", "progress": None, "error": None}
+            self.publish()
             reason = self.cannot_install_reason()
             if reason:
                 raise UpdateError(reason)

@@ -31,7 +31,8 @@ from monitorapp.engine import ApiError
 from monitorapp.remote import PC_ONLY
 from monitorapp.server import App
 from tests.test_core import MUTATE, call, closed_port, data_dir, dummy, eng, make_engine, wait_for  # noqa: F401
-from tests.test_remote import addresses, local_json, open_stream, paired, pc, refused, start_local, stop_server  # noqa: F401
+from tests.test_remote import (addresses, local_json, open_stream, paired, pc, refused,  # noqa: F401
+                               start_local, stop_server)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPO = "rossalv/MonitorApp"
@@ -670,6 +671,25 @@ def test_a_bad_download_fails_before_anything_is_stopped_or_changed(gh, app_dir)
     gh.zips["v1.2.0"] = make_zip(NEW)
     u.stop_monitors = lambda: None
     assert install_and_wait(u)["install"]["state"] == "restarting"
+
+
+def test_quitting_before_the_files_change_cancels_the_install(gh, app_dir, monkeypatch):
+    gh.zips["v1.2.0"] = make_zip(NEW)
+    before = tree(app_dir, skip=("data/",))
+    u = make_updater(app_dir)
+    u.stop_monitors = lambda: pytest.fail("quitting stops the monitors itself")
+    real_check = upd.check_zip
+
+    def check_then_quit(path, version):
+        bundle = real_check(path, version)
+        u.close()  # Quit while the download was being checked
+        return bundle
+
+    monkeypatch.setattr(upd, "check_zip", check_then_quit)
+    status = install_and_wait(u)
+    assert status["install"] == {"state": "failed", "progress": None,
+                                 "error": "Update failed: MonitorApp was closed. Nothing was changed."}
+    assert tree(app_dir, skip=("data/",)) == before
 
 
 def test_something_in_the_way_of_a_new_file_stops_the_update(gh, app_dir):
