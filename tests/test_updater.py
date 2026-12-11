@@ -757,6 +757,156 @@ def test_something_in_the_way_of_a_new_file_stops_the_update(gh, app_dir):
     assert status["install"]["state"] == "failed" and "monitorapp/extras is in the way" in status["install"]["error"]
 
 
+MINE = {"tax-return-2025.pdf": b"%PDF-1.7 mine", "photos/holiday.jpg": b"\xff\xd8 mine"}
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction", "bind mount"])
+def test_old_files_are_never_removed_through_a_link_junction_or_mount(gh, app_dir, tmp_path, monkeypatch, kind):
+    """docs/archive leads to the user's own folder somewhere else. A junction (Windows)
+    isn't a link to os.path.islink and a bind mount (Linux) from the same disk looks
+    like a plain folder: both are stood in for here by a plain folder the checks are
+    told about, as the real ones can't be made in a test."""
+    gh.zips["v1.2.0"] = make_zip(NEW)
+    archive = app_dir / "docs" / "archive"
+    mine = tmp_path / "My Documents"
+    write_tree(mine, MINE)
+    if kind == "symlink":
+        archive.symlink_to(mine, target_is_directory=True)
+    else:
+        write_tree(archive, MINE)
+        real = os.path.normcase(os.path.realpath(archive))
+        if kind == "junction":
+            monkeypatch.setattr(upd, "_is_junction", lambda p: os.path.normcase(os.path.realpath(p)) == real)
+        else:
+            real_mounts = upd._mount_points
+            monkeypatch.setattr(upd, "_mount_points", lambda: real_mounts() | {real})
+    u = make_updater(app_dir)
+    status = install_and_wait(u)
+    assert status["install"]["state"] == "restarting"
+    assert tree(mine) == MINE and (kind == "symlink" or tree(archive) == MINE)
+    assert "monitorapp/monitors/old_store.py" not in tree(app_dir)  # the release's own stale files still go
+    manifest = json.loads((app_dir / "data" / "updates" / "backup-1.1.0" / "backup.json").read_text())
+    assert not [rel for rel in manifest["deleted"] if rel.startswith("docs/archive")]
+
+    # A release with a file in there stops before anything changes.
+    gh.zips["v1.3.0"] = make_zip({**NEW, "monitorapp/__init__.py": init_py("1.3.0"), "docs/archive/x.md": b"x"})
+    gh.release, gh.etag = release_json("v1.3.0"), '"release-2"'
+    u = make_updater(app_dir, current="1.2.0")
+    u.stop_monitors = lambda: pytest.fail("the monitors must keep running")
+    status = install_and_wait(u, "1.3.0")
+    assert status["install"]["state"] == "failed" and "docs/archive is in the way" in status["install"]["error"]
+    assert tree(mine) == MINE and not (mine / "x.md").exists()
+
+
+def case_sensitive(folder: Path) -> bool:
+    (folder / "Case-Probe").write_text("x")
+    try:
+        return not (folder / "case-probe").exists()
+    finally:
+        (folder / "Case-Probe").unlink()
+
+
+def test_a_file_renamed_only_in_case_does_not_keep_its_old_name(gh, app_dir):
+    """On a case-sensitive disk (Linux) the old name is a stale file: a removed plugin
+    must not keep loading. On Windows and macOS the old name goes before the new one is
+    written, so the file gets the release's name (Python's imports check the case)."""
+    write_tree(app_dir, {"monitorapp/monitors/OldStore.py": b"# store\n"})
+    gh.zips["v1.2.0"] = make_zip({**NEW, "monitorapp/monitors/oldstore.py": b"# store\n"})
+    assert install_and_wait(make_updater(app_dir))["install"]["state"] == "restarting"
+    names = os.listdir(app_dir / "monitorapp" / "monitors")
+    assert "oldstore.py" in names and "OldStore.py" not in names
+    assert (app_dir / "monitorapp" / "monitors" / "oldstore.py").read_bytes() == b"# store\n"
+    manifest = json.loads((app_dir / "data" / "updates" / "backup-1.1.0" / "backup.json").read_text())
+    assert "monitorapp/monitors/OldStore.py" in manifest["deleted"]
+    assert "monitorapp/monitors/oldstore.py" in manifest["added"]
+    if not case_sensitive(app_dir):  # Windows / macOS: one file, same bytes, new name
+        assert (app_dir / "data/updates/backup-1.1.0/files/monitorapp/monitors/OldStore.py").exists()
+
+
+def simulate_case_insensitive(monkeypatch, root: Path) -> None:
+    """Make ``root`` behave like a Windows or macOS disk in this process: a name finds a
+    file whatever its case, and replacing a file keeps the name it had (the worst case)."""
+    top = str(root)
+    real_lstat, real_listdir = os.lstat, os.listdir
+
+    def actual(path):
+        if isinstance(path, int):
+            return path
+        p = os.fspath(path)
+        if not isinstance(p, str) or not p.startswith(top + os.sep):
+            return path
+        cur = top
+        for part in p[len(top) + 1:].split(os.sep):
+            nxt = os.path.join(cur, part)
+            try:
+                real_lstat(nxt)
+            except OSError:
+                try:
+                    same = [n for n in real_listdir(cur) if n.casefold() == part.casefold()]
+                except OSError:
+                    same = []
+                nxt = os.path.join(cur, same[0]) if same else nxt
+            cur = nxt
+        return cur
+
+    def wrap(fn, *positions):
+        def mapped(*args, **kw):
+            args = list(args)
+            for i in positions:
+                if i < len(args):
+                    args[i] = actual(args[i])
+            return fn(*args, **kw)
+        return mapped
+
+    import builtins
+    for name in ("stat", "lstat", "remove", "unlink"):
+        monkeypatch.setattr(os, name, wrap(getattr(os, name), 0))
+    monkeypatch.setattr(os, "replace", wrap(os.replace, 0, 1))
+    monkeypatch.setattr(io, "open", wrap(io.open, 0))
+    monkeypatch.setattr(builtins, "open", wrap(builtins.open, 0))
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_case_only_rename_on_a_disk_that_ignores_case(gh, app_dir, monkeypatch, fail):
+    write_tree(app_dir, {"monitorapp/monitors/OldStore.py": b"# store\n"})
+    gh.zips["v1.2.0"] = make_zip({**NEW, "monitorapp/monitors/oldstore.py": b"# store\n"})
+    before = tree(app_dir, skip=("data/",))
+    if fail:  # the last write fails: everything goes back, the old name included
+        real_write = upd._write_file
+        monkeypatch.setattr(upd, "_write_file", lambda path, data, ex: (_ for _ in ()).throw(OSError(28, "Disk full"))
+                            if path.name == "__init__.py" else real_write(path, data, ex))
+    u = make_updater(app_dir)
+    assert u.check()["available"]
+    simulate_case_insensitive(monkeypatch, app_dir)
+    assert (app_dir / "monitorapp" / "monitors" / "OLDSTORE.PY").exists()  # the simulation works
+    restarted = threading.Event()
+    u.on_restart = restarted.set
+    u.install("1.2.0")
+    wait_for(restarted.is_set, timeout=15)
+    monkeypatch.undo()
+    names = os.listdir(app_dir / "monitorapp" / "monitors")
+    if fail:
+        assert "OldStore.py" in names and "oldstore.py" not in names
+        assert tree(app_dir, skip=("data/",)) == before
+    else:
+        assert "oldstore.py" in names and "OldStore.py" not in names
+
+
+def test_a_download_or_check_that_trickles_is_stopped(gh, tmp_path, monkeypatch):
+    gh.zips["v1.2.0"] = make_zip(NEW)
+    gh.drip = 0.1
+    monkeypatch.setattr(upd, "DOWNLOAD_DEADLINE_S", 0.5)
+    started = time.monotonic()
+    with pytest.raises(upd.UpdateError, match="too slow and was stopped"):
+        upd.download("v1.2.0", tmp_path)
+    assert time.monotonic() - started < 5 and list(tmp_path.iterdir()) == []
+    body = json.dumps(release_json(body="x" * 5000)).encode()
+    gh.latest_reply = (200, {"Content-Type": "application/json", "Content-Length": str(len(body))}, body)
+    monkeypatch.setattr(upd, "CHECK_DEADLINE_S", 0.5)
+    with pytest.raises(upd.UpdateError, match="didn't answer in time"):
+        upd.fetch_latest()
+
+
 def test_a_git_clone_or_the_exe_is_not_updated(gh, app_dir, monkeypatch):
     gh.zips["v1.2.0"] = make_zip(NEW)
     u = make_updater(app_dir)
@@ -1009,6 +1159,31 @@ def test_an_install_cut_off_halfway_is_undone_at_the_next_start(gh, guarded, mon
     assert pending(guarded.root)["message"] == "The update to 1.2.0 was interrupted, so MonitorApp went back to 1.1.0."
 
 
+def load_main_py():
+    spec = importlib.util.spec_from_file_location("monitorapp_main", REPO_ROOT / "main.py")
+    main_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(main_mod)
+    return main_mod
+
+
+def test_the_data_folder_for_the_guard_and_the_next_copy(tmp_path, monkeypatch):
+    main_mod = load_main_py()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MONITORAPP_DATA", raising=False)
+    here = tmp_path.resolve()
+    for argv, found in ([[], main_mod.ROOT / "data"], [["--data-dir", "d1"], here / "d1"],
+                        [["--data-dir=d2"], here / "d2"], [["--data", "d3"], here / "d3"],
+                        [["--d=d4", "--port", "9"], here / "d4"], [["--data-dir", "a", "--data-dir", "b"], here / "b"]):
+        assert main_mod._data_dir(argv) == found
+        assert main_mod.restart_args(argv, found)[-3:] == ["--data-dir", str(found), "--after-update"]
+    assert main_mod.restart_args(["--port", "9", "--data", "x", "--after-update", "--browser"], here / "x") == [
+        "--port", "9", "--browser", "--data-dir", str(here / "x"), "--after-update"]
+    monkeypatch.setenv("MONITORAPP_DATA", "rel")
+    assert main_mod._data_dir(["--port", "9"]) == here / "rel"
+    assert app_mod._restart_args(["--d", "x", "--no-window"], here / "x") == main_mod.restart_args(
+        ["--d", "x", "--no-window"], here / "x")
+
+
 def test_the_guard_only_restores_inside_the_app_folder(tmp_path):
     spec = importlib.util.spec_from_file_location("monitorapp_main", REPO_ROOT / "main.py")
     main_mod = importlib.util.module_from_spec(spec)
@@ -1169,18 +1344,20 @@ def test_without_a_launcher_the_app_starts_its_next_copy_itself(gh, app_dir, mon
     monkeypatch.delenv("MONITORAPP_LAUNCHER", raising=False)
     started: list = []
     monkeypatch.setattr(app_mod.subprocess, "Popen", lambda cmd, **kw: started.append((cmd, kw)))
-    data, port = tmp_path / "appdata", closed_port()
+    monkeypatch.chdir(tmp_path)  # started from another folder, with a relative data folder
+    data, port = (tmp_path / "appdata").resolve(), closed_port()
     result: dict = {}
-    thread = start_app(["--no-window", "--port", str(port), "--data-dir", str(data)], result)
+    thread = start_app(["--no-window", "--port", str(port), "--data", "appdata"], result)
     wait_for(lambda: ping(port), timeout=10)
     local_json(port, "POST", "/api/update/check")
     assert local_json(port, "POST", "/api/update/install", {"version": "1.2.0"})[0] == 202
     thread.join(20)
     assert result["rc"] == 0 and len(started) == 1
     cmd, kw = started[0]
+    # The new copy starts in the app folder: the data folder goes to it as an absolute path.
     assert cmd == [sys.executable, str(app_mod.APP_ROOT / "main.py"), "--no-window",
                    "--port", str(port), "--data-dir", str(data), "--after-update"]
-    assert kw.get("start_new_session") is True or os.name == "nt"
+    assert kw["cwd"] == str(app_mod.APP_ROOT) and (kw.get("start_new_session") is True or os.name == "nt")
     assert json.loads((data / "updates" / "restart.json").read_text())["window"] == "none"
 
 
@@ -1258,9 +1435,7 @@ def test_run_sh_starts_monitorapp_again_on_the_restart_code(tmp_path, shell, cod
 
 
 def test_the_restart_code_is_the_same_everywhere_and_not_abort():
-    spec = importlib.util.spec_from_file_location("monitorapp_main", REPO_ROOT / "main.py")
-    main_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(main_mod)
+    main_mod = load_main_py()
     assert main_mod.RESTART_EXIT_CODE == upd.RESTART_EXIT_CODE == app_mod.RESTART_EXIT_CODE == 75
     assert '[ "$code" -eq 75 ]' in (REPO_ROOT / "run.sh").read_text()
 
