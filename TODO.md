@@ -59,8 +59,44 @@ Notes for when we build it:
   small helper that swaps the file after the app quits.
 - If the folder is a `git clone`, a `git pull` does the same job.
 
+### [ ] Run in the background, no console window
+
+Today `run.bat` starts `python.exe`, which needs a console window, and closing that
+window quits MonitorApp. This isn't a Python limitation: `pythonw.exe`, or an `.exe`
+built as a windowed app, runs without any console.
+
+- A tray icon next to the clock (like Discord) with Open dashboard, Start all / Stop all
+  and Quit. Closing the dashboard window leaves the monitors running.
+- Optional "Start with Windows" switch in Settings.
+- `run.bat` shows its console only for first-time setup or an error, then starts the app
+  in the background and closes itself.
+- Logs already go to `data/logs/monitorapp.log`, and Settings already has Quit.
+- Goes together with the one-click `.exe` (built as a windowed app). Tray icon library:
+  `pystray` (small, pure Python).
+
+### [ ] Window that matches the app's theme
+
+The window's title bar stays light grey in dark mode.
+
+- The next release already tells the window the app's colour (`theme-color`) whenever
+  the theme changes, which Edge/Chrome app windows use for their title bar. Check it on
+  Windows first.
+- Full fix: show the app in its own native window (pywebview, bundled in the `.exe`) and
+  draw the title bar inside the app (drag area, minimise / maximise / close), like
+  Discord or Spotify, so it matches dark and light exactly.
+
 ## Ideas to consider
 
 Suggestions that came up while building the app; delete any you don't want.
 
 - [ ] Export / import tasks and proxy lists (back up or move to another PC).
+- [ ] Task names: show the store's real name (e.g. "Unheardof", "Sneakersnstuff") with the
+      domain underneath, instead of "Shopify · domain" over "All products". The icon and
+      the filter buttons already show the store type.
+- [ ] Status text is cut off in the task list ("Watching 198 products · 64 in …"): let it
+      wrap onto a second line.
+- [ ] Each store's own logo instead of the generic bag / star icons.
+- [ ] Row buttons (stop, edit, duplicate, delete) only appear on hover, so the list looks
+      calmer.
+- [ ] Use the empty space under a short task list, e.g. a "Latest alerts" strip on the
+      Tasks page.
