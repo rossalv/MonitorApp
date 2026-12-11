@@ -258,6 +258,39 @@ def test_a_locked_store_keeps_its_task_running_without_errors(tmp_path):
     assert view["status"] == "running" and "password page up" in view["status_text"]
 
 
+def test_parked_domain_is_reported_as_a_wrong_address():
+    # A typo'd domain (e.g. afewstore.com for afew-store.com) is often parked: it answers
+    # with an odd status and no Shopify headers.
+    def parked(handler):
+        handler.server_version = "Parking/1.0"  # the Server header parking services send
+        return 441, {}, b""
+
+    with serve(parked) as base:
+        monitor, _ = start(base)
+        with pytest.raises(MonitorError, match="answered HTTP 441 and looks like a parked domain.*Check the store address"):
+            monitor.check()
+
+
+def test_non_shopify_site_is_reported_as_a_wrong_address():
+    store = FakeShopify([make_product(1)])
+    store.shopify_headers = False
+    store.mode = "html"
+    with serve(store.handle) as base:
+        monitor, _ = start(base)
+        with pytest.raises(MonitorError, match="doesn't look like a Shopify store. Check the store address"):
+            monitor.check()
+
+
+def test_shopify_error_statuses_are_not_called_a_wrong_address():
+    store = FakeShopify([make_product(i) for i in range(1, 4)])
+    store.fail_pages[1] = [403]
+    with serve(store.handle) as base:
+        monitor, _ = start(base)
+        with pytest.raises(HttpError) as info:
+            monitor.check()
+        assert info.value.status == 403 and "Check the store address" not in str(info.value)
+
+
 def test_bot_wall_page_is_reported():
     store = FakeShopify([make_product(1)])
     store.mode = "html"

@@ -45,6 +45,7 @@ class FakeShopify:
         self.mode = "ok"
         self.fail_pages: dict[int, list[int]] = {}  # feed page -> statuses to answer first, one per request
         self.requests: list[str] = []   # paths with query string, in order
+        self.shopify_headers = True     # False: answer like a site that isn't on Shopify
 
     def product(self, pid: int) -> dict:
         return next(p for p in self.products if p["id"] == pid)
@@ -55,6 +56,12 @@ class FakeShopify:
                 for path in self.requests if urlsplit(path).path.endswith("products.json")]
 
     def handle(self, handler) -> tuple[int, dict, bytes]:
+        status, headers, body = self._route(handler)
+        if self.shopify_headers:
+            headers = {**headers, "X-ShopId": "12345", "Powered-By": "Shopify"}  # like every real Shopify response
+        return status, headers, body
+
+    def _route(self, handler) -> tuple[int, dict, bytes]:
         self.requests.append(handler.path)
         parts = urlsplit(handler.path)
         if parts.path == "/meta.json":

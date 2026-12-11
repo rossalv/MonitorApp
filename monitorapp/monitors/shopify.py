@@ -278,8 +278,10 @@ class ShopifyMonitor(BaseMonitor):
                 return products, True
         if full_scan and not self._page_cap_warned:
             self._page_cap_warned = True
-            self.log(f"Stopped after {MAX_PAGES} pages ({len(products):,} products): "
-                     "products beyond that are not watched", "warning")
+            self.log(f"Stopped after {MAX_PAGES} pages ({len(products):,} products): the oldest products "
+                     "beyond that are not watched. For a store this big, set Advanced → Product feed to one "
+                     "collection (e.g. /collections/sneakers/products.json), or raise \"Full scan every N "
+                     "checks\" so most checks only read the newest page.", "warning")
         return products, False
 
     def _fetch_later_page(self, page: int) -> list:
@@ -314,6 +316,9 @@ class ShopifyMonitor(BaseMonitor):
         if resp.status == 404:
             raise MonitorError(f"{self.host}{urlsplit(endpoint).path} returned 404 — this isn't a Shopify "
                                "store, or its product feed is disabled")
+        shopify = _served_by_shopify(resp)
+        if not shopify and 400 <= resp.status < 500 and resp.status not in (401, 403, 429, 430):
+            raise MonitorError(_not_shopify_message(self.host, resp))
         resp.raise_for_status()  # 429/430 become RateLimited: the engine backs off or rotates proxy
         try:
             data = resp.json()
@@ -321,6 +326,10 @@ class ShopifyMonitor(BaseMonitor):
             data = None
         batch = data.get("products") if isinstance(data, dict) else None
         if not isinstance(batch, list):
+            if not shopify:
+                raise MonitorError(f"{self.host} sent a web page instead of product data, and it doesn't look "
+                                   "like a Shopify store. Check the store address; if it's right, the store "
+                                   "may be showing a bot check: try proxies or a longer delay.")
             raise MonitorError(f"{self.host} sent a web page instead of product data. The store may be "
                                "password protected or showing a bot check; try proxies or a longer delay.")
         return batch
@@ -506,6 +515,23 @@ def _product_image(product: dict) -> str:
         if isinstance(featured, dict) and featured.get("src"):
             return str(featured["src"])
     return ""
+
+
+_SHOPIFY_HEADERS = ("x-shopid", "x-sorting-hat-shopid", "x-shopify-stage", "x-shardid")
+
+
+def _served_by_shopify(resp) -> bool:
+    """Shopify marks its responses (also error pages) with its own headers."""
+    headers = resp.headers
+    return any(h in headers for h in _SHOPIFY_HEADERS) or "shopify" in headers.get("powered-by", "").lower()
+
+
+def _not_shopify_message(host: str, resp) -> str:
+    parked = "parking" in resp.headers.get("server", "").lower()
+    what = "looks like a parked domain, not a shop" if parked else "doesn't look like a Shopify store"
+    return (f"{host} answered HTTP {resp.status} and {what}. Check the store address: "
+            "a missing hyphen or a different domain is the usual cause (open the store in your "
+            "browser and copy the address from there).")
 
 
 def _haystack(product: dict) -> list[str]:
