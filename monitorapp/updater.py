@@ -985,7 +985,8 @@ class Updater:
         changed = len(plan.write)
         removed = f", {len(plan.delete)} old file{'' if len(plan.delete) == 1 else 's'} removed" if plan.delete else ""
         self._log("info", f"Installed MonitorApp {version}: {changed} file{'' if changed == 1 else 's'} "
-                          f"updated{removed}. The old files are in data/updates/{backup}. Restarting...")
+                          f"updated{removed}. The old files are kept in updates/{backup} in the data folder. "
+                          "Restarting...")
         if plan.delete:
             shown = ", ".join(plan.delete[:10]) + (f" and {len(plan.delete) - 10} more" if len(plan.delete) > 10
                                                     else "")
