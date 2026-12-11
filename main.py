@@ -30,10 +30,14 @@ _VERSION = re.compile(r"""^__version__\s*=\s*["']([^"'\r\n]+)["']""", re.MULTILI
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     data_dir = _data_dir(argv)
-    _undo_interrupted_update(data_dir)
+    _undo_interrupted_update(data_dir, wait=20.0 if "--after-update" in argv else 0.0)
     try:
         return _load_app()(argv)
-    except Exception:
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # SystemExit too: a new version that rejects the old arguments
+        if isinstance(exc, SystemExit) and exc.code in (None, 0, RESTART_EXIT_CODE):
+            raise
         if not _undo_failed_update(data_dir):
             raise
     return _start_again(argv)
@@ -45,12 +49,13 @@ def _load_app():
 
 
 # ------------------------------------------------------------------------- the guard
-def _undo_interrupted_update(data_dir: Path) -> None:
-    """An update stopped while it was replacing files: put the old ones back."""
+def _undo_interrupted_update(data_dir: Path, wait: float = 0.0) -> None:
+    """An update stopped while it was replacing files: put the old ones back. ``wait``:
+    how long the copy before may still need to let go of the data folder."""
     pending = _read_pending(data_dir)
     if not pending or pending.get("state") != "installing":
         return
-    lock = _lock(data_dir)
+    lock = _lock(data_dir, wait)
     if lock is None:  # the copy that is installing it is still running
         return
     try:
@@ -77,13 +82,13 @@ def _undo_failed_update(data_dir: Path) -> bool:
     pending = _read_pending(data_dir)
     if not pending or pending.get("state") != "installed" or disk_version() != pending.get("to"):
         return False  # not right after an update (or already rolled back once: never loop)
-    traceback.print_exc()
     error = "".join(traceback.format_exception_only(*sys.exc_info()[:2])).strip()[:300]
     old, new = pending.get("from"), pending.get("to")
-    lock = _lock(data_dir)
+    lock = _lock(data_dir, 5.0)
     if lock is None:
         return False
     try:
+        traceback.print_exc()
         _console(f"\n  MonitorApp {new} didn't start. Putting {old} back...")
         try:
             restore(data_dir, pending)
@@ -197,24 +202,29 @@ def _data_dir(argv: list[str]) -> Path:
         return found
 
 
-def _lock(data_dir: Path):
-    """The data folder's lock, as app.py takes it (None if another copy runs)."""
-    try:
-        fh = open(data_dir / "instance.lock", "a+b")
-    except OSError:
-        return None
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        fh.close()
-        return None
-    return fh
+def _lock(data_dir: Path, wait: float = 0.0):
+    """The data folder's lock, as app.py takes it (None if another copy runs and
+    doesn't let go within ``wait`` seconds)."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fh = open(data_dir / "instance.lock", "a+b")
+        except OSError:
+            return None
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            fh.close()
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
 
 
 def _start_again(argv: list[str]) -> int:

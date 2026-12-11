@@ -147,11 +147,23 @@ class _GitHubOnlyRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _tls_context() -> ssl.SSLContext:
+    """Verified TLS with the system's certificates, plus certifi's when it is installed
+    (curl_cffi brings it): a python.org Python on macOS has none of its own."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi  # type: ignore
+
+        ctx.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
 def _open(url: str, headers: dict, timeout: float):
     """A direct request (system proxy settings only, never a task's proxies), TLS verified."""
     _check_url(url)
-    opener = urllib.request.build_opener(_GitHubOnlyRedirects(),
-                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener = urllib.request.build_opener(_GitHubOnlyRedirects(), urllib.request.HTTPSHandler(context=_tls_context()))
     req = urllib.request.Request(url, headers={"User-Agent": f"MonitorApp/{__version__}", **headers})
     resp = opener.open(req, timeout=timeout)
     _check_url(resp.geturl())
@@ -660,14 +672,14 @@ class Updater:
     def __init__(self, data_dir: Path, *, get_settings: Callable[[], dict] | None = None,
                  publish: Callable[[str, Any], None] | None = None,
                  log_fn: Callable[[str, str], Any] | None = None, app_root: Path | None = None,
-                 current: str = __version__, first_delay: float = FIRST_CHECK_DELAY_S,
+                 current: str | None = None, first_delay: float = FIRST_CHECK_DELAY_S,
                  tick: float = AUTO_TICK_S):
         self.data_dir = Path(data_dir)
         self.updates_dir = self.data_dir / "updates"
         self.cache_file = self.data_dir / "update.json"
         self.pending_file = self.updates_dir / "pending.json"
         self.app_root = Path(app_root) if app_root is not None else APP_ROOT
-        self.current = current
+        self.current = current or __version__
         self._get_settings = get_settings or (lambda: {})
         self._publish_fn = publish or (lambda event, data: None)
         self._log_fn = log_fn or (lambda level, msg: None)
@@ -982,6 +994,7 @@ class Updater:
         except OSError:
             return None
         if not isinstance(pending, dict) or pending.get("state") == "done":
+            self._remove_downloads()  # a download cut off by quitting
             return None
         old, new = str(pending.get("from") or "?"), str(pending.get("to") or "?")
         state = pending.get("state")
@@ -1019,6 +1032,13 @@ class Updater:
         for path in backups:
             if path.name != keep:
                 shutil.rmtree(path, ignore_errors=True)
+        self._remove_downloads()
+
+    def _remove_downloads(self) -> None:
+        try:
+            entries = list(self.updates_dir.iterdir())
+        except OSError:
+            return
         for path in entries:
             if path.is_file() and path.name.endswith((".zip", ".zip.part")):
                 _remove(path)

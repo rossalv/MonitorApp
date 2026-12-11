@@ -841,6 +841,8 @@ a.alert-title:hover .alert-title-icon { color: var(--accent-text); }
   overflow-wrap: normal;
 }
 .release-notes-text pre code { padding: 0; border: 0; background: none; font-size: inherit; }
+/* `code` that wraps onto the next line gets its box on both lines */
+.release-notes-text :not(pre) > code { -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .release-notes-text hr { height: 0; margin: 14px 0 0; border: 0; border-top: 1px solid var(--border); }
 .release-notes-text a { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 2px; }
 .release-notes-text a:hover { text-decoration-color: currentColor; }
