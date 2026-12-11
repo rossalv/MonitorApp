@@ -118,8 +118,7 @@ export function createPhoneAccessSection({ section, row, boundSwitch, boundInput
     }
     statusError.hidden = !remote.error;
     if (remote.error) {
-      statusError.replaceChildren(icon('alert-circle', { size: 15 }), h('span', null, remote.error,
-        /in use|address already|10048|98\b/i.test(remote.error) ? ' Another program is using this port: pick another one below.' : ''));
+      statusError.replaceChildren(icon('alert-circle', { size: 15 }), h('span', null, remote.error));
     }
     firewall.hidden = !remote.listening;
 
@@ -137,7 +136,9 @@ export function createPhoneAccessSection({ section, row, boundSwitch, boundInput
     // Without an address there is no QR code, but the code can still be typed in.
     const canPair = on && remote.listening;
     pairBtn.disabled = !canPair;
-    setText(pairNote, !on ? 'Turn on phone access first.' : !remote.listening ? 'Phone access isn’t listening yet.' : '');
+    setText(pairNote, !on ? 'Turn on phone access first.'
+      : remote.error ? 'Phone access isn’t working: see Status above.'
+        : !remote.listening ? 'Phone access isn’t listening yet.' : '');
     pairNote.hidden = canPair;
     renderDevices(deviceList, remote.devices, { removable: () => true });
   }
@@ -225,6 +226,7 @@ export function openPairDialog() {
   let errorText = '';
   let pairedName = '';
   let closeTimer = 0;
+  let closed = false;
 
   const countdown = h('span', { class: 'pair-countdown num' });
   const body = h('div', { class: 'pair-dialog-body', 'aria-live': 'polite' });
@@ -237,6 +239,10 @@ export function openPairDialog() {
     render();
     try {
       pairing = await api.post('/api/remote/pairing');
+      if (closed) { // closed while the code was being made: don't leave it usable
+        api.del('/api/remote/pairing').catch(() => {});
+        return;
+      }
       urlIndex = 0;
       state = 'ready';
     } catch (err) {
@@ -346,6 +352,7 @@ export function openPairDialog() {
   });
 
   modal.onClose = () => {
+    closed = true;
     off();
     clearInterval(timer);
     clearTimeout(closeTimer);

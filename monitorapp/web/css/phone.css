@@ -301,7 +301,7 @@
   .advanced > .form-section-body { padding: 6px 12px 14px; }
 
   /* Proxy tester results: one block per proxy instead of a wide table. */
-  .proxy-tester .table-scroll { overflow: auto; }
+  .proxy-tester .table-scroll { max-height: none; } /* the sheet scrolls, not a box inside it */
   .proxy-tester .data-table thead { display: none; }
   .proxy-tester .data-table tr {
     display: grid;
@@ -317,6 +317,7 @@
   .proxy-tester .data-table td:nth-child(5) { grid-column: 1 / -1; max-width: none; white-space: normal; overflow-wrap: anywhere; }
   .proxy-tester .data-table td:nth-child(5):empty { display: none; }
   .tester-row { flex-direction: column; }
+  .tester-row .input { flex: none; }
   .tester-row .btn { width: 100%; }
 
   /* --- task details: a full-screen sheet ------------------------------------------------------------ */
