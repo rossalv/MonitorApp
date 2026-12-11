@@ -3,9 +3,9 @@
 #
 # An in-app update can replace this file while it runs, and sh reads a script as it
 # goes. So everything is in functions, called on the very last line, which also exits:
-# the whole file has been read before anything runs. MonitorApp exits with code 3 to be
+# the whole file has been read before anything runs. MonitorApp exits with code 75 to be
 # started again after an update; the packages are checked first (requirements.txt may
-# have changed).
+# have changed). Keep 75 in every version: the copy running during an update is old.
 
 setup() {
   # A .venv that can't run pip is broken (setup interrupted, or its Python moved): rebuild it.
@@ -33,7 +33,7 @@ main() {
     setup || return 1
     code=0
     .venv/bin/python main.py "$@" || code=$?
-    [ "$code" -eq 3 ] || return "$code"
+    [ "$code" -eq 75 ] || return "$code"
   done
 }
 

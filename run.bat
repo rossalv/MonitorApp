@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 title MonitorApp
-rem Tells MonitorApp that this file starts it again when it exits with code 3 (after an update).
+rem Tells MonitorApp that this file starts it again when it exits with code 75 (after an update).
 set "MONITORAPP_LAUNCHER=1"
 
 :start
@@ -61,10 +61,11 @@ rem one line at a time from a byte offset: after Python exits it would read the 
 rem of the NEW file at the old offset, which can be the middle of a line. So everything
 rem that runs after Python is on the same line as Python (cmd reads the whole line before
 rem it runs any of it) and that line is only left with goto, which looks the label up
-rem again in the file as it is now. Exit code 3 = restart: back to the start label, which
-rem installs a changed requirements.txt first. Keep that line on one line, and keep the
-rem start label above in every version of this file.
-".venv\Scripts\python.exe" main.py %* & (if errorlevel 3 if not errorlevel 4 goto start) & (if errorlevel 1 pause) & goto :eof
+rem again in the file as it is now. Exit code 75 = restart: back to the start label, which
+rem installs a changed requirements.txt first. (Not 3: a Python that crashes with abort()
+rem exits with 3 on Windows.) Keep that line on one line, keep the start label above,
+rem and keep 75, in every version of this file: the copy running during an update is old.
+".venv\Scripts\python.exe" main.py %* & (if errorlevel 75 if not errorlevel 76 goto start) & (if errorlevel 1 pause) & goto :eof
 
 :nopython
 echo.

@@ -11,14 +11,16 @@ Installing (on the PC only; not from a git clone or the .exe):
 1. download the release zip (https on GitHub's hosts only, every redirect included; at
    most 40 MB) to ``data/updates/<tag>.zip``
 2. check it before touching anything: one top folder, only safe file names, at most
-   5000 files and 100 MB unpacked, the files MonitorApp needs, and a ``__version__``
-   (read as text, never run) equal to the tag
+   5000 files and 100 MB unpacked, the files MonitorApp needs, a ``__version__`` (read
+   with ``ast``, never run) equal to the tag, and Python files this Python can compile
 3. work out what changes (identical files are left alone) and copy every file that will
    be overwritten or deleted to ``data/updates/backup-<old version>/``
 4. stop the monitors as Quit does, write ``data/updates/pending.json``, replace the files
-   (temp file + os.replace), delete files the new version doesn't have (only under
-   monitorapp/, tests/ and docs/), then restart. If anything fails, the backup is put
-   back and the app restarts on the old version (its monitors were stopped).
+   (temp file + os.replace; ``monitorapp/__init__.py``, which holds the version, last),
+   delete files the new version doesn't have (only under monitorapp/, tests/ and docs/,
+   and never through a link, junction or mount point), then restart. If anything fails,
+   the backup is put back and the app restarts on the old version (its monitors were
+   stopped).
 
 The data folder, .venv, venv and .git are never read, written or deleted. After the
 restart ``after_start()`` reports the result to the UI. If the new version fails before
@@ -28,6 +30,7 @@ in the package that just failed.
 
 from __future__ import annotations
 
+import ast
 import http.client
 import json
 import logging
@@ -61,7 +64,10 @@ API_BASE = "https://api.github.com"
 ALLOWED_HOSTS = {"api.github.com", "codeload.github.com", "github.com"}
 SCHEME = "https"  # every request and every redirect hop
 
-RESTART_EXIT_CODE = 3  # run.bat / run.sh start MonitorApp again on this exit code
+# run.bat / run.sh start MonitorApp again on this exit code. Not 3: on Windows abort()
+# (a "Fatal Python error") exits with 3, and that must not restart. Never change it:
+# the launcher that is running during an update is the OLD version's.
+RESTART_EXIT_CODE = 75
 APP_ROOT = Path(__file__).resolve().parent.parent  # the folder with main.py and run.bat
 
 FIRST_CHECK_DELAY_S = 20.0  # after the app starts
@@ -70,7 +76,9 @@ RETRY_FAILED_CHECK_S = 3600.0
 AUTO_TICK_S = 600.0
 MANUAL_CHECK_GAP_S = 60.0
 API_TIMEOUT_S = 15.0
-DOWNLOAD_TIMEOUT_S = 30.0
+DOWNLOAD_TIMEOUT_S = 30.0  # per read
+CHECK_DEADLINE_S = 60.0  # in all: a connection that trickles can't hold a check forever
+DOWNLOAD_DEADLINE_S = 600.0
 MAX_API_BYTES = 1024 * 1024
 MAX_DOWNLOAD = 40 * 1024 * 1024
 MAX_UNPACKED = 100 * 1024 * 1024
@@ -94,10 +102,12 @@ TIMED_OUT = "GitHub didn't answer in time. Try again in a minute."
 TLS_FAILED = "Couldn't make a secure connection to GitHub. Check that the PC's date and time are right."
 JUNK = "GitHub sent an answer MonitorApp didn't understand. Try again later."
 
-_TAG = re.compile(r"v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})")
-_VERSION_LINE = re.compile(r"""^__version__\s*=\s*(["'])([^"'\r\n]{1,40})\1""", re.MULTILINE)
-_RESERVED = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])"
-                       r"(?:\..*)?", re.IGNORECASE)
+_TAG = re.compile(r"v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})")  # ASCII digits only
+_PLAIN_VERSION = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}")
+# Windows device names: "nul", "NUL.txt" and "nul .txt" all open the device.
+_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{d}{n}" for d in ("COM", "LPT")
+                                                                for n in "0123456789¹²³"}
+_SHORT_NAME = re.compile(r"~[0-9]")  # an 8.3 alias like VENV~1 could name another folder on Windows
 _BAD_CHAR = re.compile(r'[\x00-\x1f\x7f<>:"|?*\\]')
 _DRIVE = re.compile(r"[A-Za-z]:")
 _SYMLINK = 0o120000
@@ -227,9 +237,17 @@ def fetch_latest(etag: str = "") -> tuple[bool, dict | None, str]:
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     if etag:
         headers["If-None-Match"] = etag
+    deadline = time.monotonic() + CHECK_DEADLINE_S
     try:
         with _open(f"{API_BASE}/repos/{REPO}/releases/latest", headers, API_TIMEOUT_S) as resp:
-            raw = resp.read(MAX_API_BYTES + 1)
+            raw = b""
+            while len(raw) <= MAX_API_BYTES:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                raw += chunk
+                if time.monotonic() > deadline:
+                    raise UpdateError(TIMED_OUT)
             new_etag = resp.headers.get("ETag") or ""
     except urllib.error.HTTPError as exc:
         exc.close()
@@ -260,6 +278,7 @@ def download(tag: str, dest_dir: Path, progress: Callable[[float | None], None] 
     dest_dir.mkdir(parents=True, exist_ok=True)
     part, final = dest_dir / f"{tag}.zip.part", dest_dir / f"{tag}.zip"
     too_big = f"The download is bigger than {MAX_DOWNLOAD // (1024 * 1024)} MB, far more than a MonitorApp release"
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE_S
     try:
         with _open(f"{API_BASE}/repos/{REPO}/zipball/{quote(tag)}", {}, DOWNLOAD_TIMEOUT_S) as resp:
             try:
@@ -279,6 +298,9 @@ def download(tag: str, dest_dir: Path, progress: Callable[[float | None], None] 
                     got += len(chunk)
                     if got > MAX_DOWNLOAD:
                         raise UpdateError(too_big)
+                    if time.monotonic() > deadline:
+                        raise UpdateError(f"The download was too slow and was stopped after "
+                                          f"{round(DOWNLOAD_DEADLINE_S / 60)} minutes. Try again later")
                     fh.write(chunk)
                     if progress and total:
                         progress(min(1.0, got / total))
@@ -342,8 +364,10 @@ def _check_name(info: zipfile.ZipInfo) -> list[str]:
             raise _not_a_release(f"a name has a character Windows doesn't allow: {shown}")
         if part.endswith((".", " ")):
             raise _not_a_release(f"a name ends with a dot or space: {shown}")
-        if _RESERVED.fullmatch(part):
+        if part.partition(".")[0].rstrip(" ").upper() in _RESERVED:
             raise _not_a_release(f"a name is reserved on Windows: {shown}")
+        if _SHORT_NAME.search(part):
+            raise _not_a_release(f"a name looks like a Windows short name: {shown}")
     if (info.external_attr >> 16) & 0o170000 == _SYMLINK:
         raise _not_a_release(f"it contains a link: {shown}")
     if info.flag_bits & 0x1:
@@ -392,43 +416,137 @@ def check_zip(path: Path, expected_version: str) -> Bundle:
         if missing:
             raise _not_a_release(f"{missing[0]} is missing")
         try:
-            init = zf.read(files["monitorapp/__init__.py"]).decode("utf-8")
-            match = _VERSION_LINE.search(init)
+            found = init_version(zf.read(files["monitorapp/__init__.py"]))
+            if found != expected_version:
+                raise _not_a_release(f"it says it is version {found or '?'}, not {expected_version}")
             for rel, info in files.items():  # reading every file checks its CRC
                 with zf.open(info) as fh:
-                    while fh.read(1024 * 1024):
-                        pass
+                    data = b"".join(iter(lambda: fh.read(1024 * 1024), b""))
+                if rel.endswith(".py") and not rel.startswith("tests/"):
+                    _check_compiles(rel, data, expected_version)
         except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, EOFError, OSError, ValueError,
-                RuntimeError, UnicodeDecodeError) as exc:
+                RuntimeError) as exc:
             raise UpdateError(f"The download is damaged ({type(exc).__name__}). Try again") from None
-        found = parse_version(match[2]) if match else None
-        if found is None or found != parse_version(expected_version):
-            raise _not_a_release(f"it says it is version {match[2] if match else '?'}, not {expected_version}")
         return Bundle(path=path, version=expected_version, files=files)
+
+
+def init_version(source: bytes | str) -> str | None:
+    """The version a monitorapp/__init__.py says it is, read with ``ast`` (never run):
+    exactly one top-level ``__version__ = "x.y.z"`` and nothing else that sets it.
+    None if it isn't that plain."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    sets = [node for node in ast.walk(tree)
+            if (isinstance(node, ast.Name) and node.id == "__version__" and not isinstance(node.ctx, ast.Load))
+            or (isinstance(node, ast.alias) and (node.asname or node.name) == "__version__")
+            or (isinstance(node, (ast.Global, ast.Nonlocal)) and "__version__" in node.names)]
+    found = [node.value.value for node in tree.body
+             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+             and node.targets[0].id == "__version__" and isinstance(node.value, ast.Constant)
+             and isinstance(node.value.value, str)]
+    if len(sets) != 1 or len(found) != 1 or not _PLAIN_VERSION.fullmatch(found[0]):
+        return None
+    return found[0] if version_text(parse_version(found[0])) == found[0] else None  # no "1.02.0"
+
+
+def _check_compiles(rel: str, data: bytes, version: str) -> None:
+    """A Python file of the release that this Python can't even compile (a typo, or
+    syntax of a newer Python) would fail at the restart, maybe in main.py itself, which
+    holds the crash guard. Compiled only, never run."""
+    try:
+        compile(data, rel, "exec", dont_inherit=True)
+    except SyntaxError as exc:
+        where = f"{rel}, line {exc.lineno}" if exc.lineno else rel
+        raise UpdateError(f"Version {version} has a file this PC's Python can't run ({where}: {exc.msg})") from None
+    except (ValueError, RecursionError, MemoryError, OverflowError) as exc:
+        raise UpdateError(f"Version {version} has a file this PC's Python can't run ({rel}: "
+                          f"{type(exc).__name__})") from None
 
 
 # ---------------------------------------------------------------------------- installing
 @dataclass
 class Plan:
     """What installing a bundle changes in the app folder (paths relative to it)."""
-    write: list[str] = field(default_factory=list)  # new or different files
+    write: list[str] = field(default_factory=list)  # new or different files; monitorapp/__init__.py last
     added: list[str] = field(default_factory=list)  # the part of ``write`` that doesn't exist yet
     delete: list[str] = field(default_factory=list)  # old files the new version doesn't have
+    renamed: list[str] = field(default_factory=list)  # old names of files whose name changes only in case
     dirs_added: list[str] = field(default_factory=list)  # folders to create, parents first
     unchanged: int = 0
+
+
+INIT_FILE = "monitorapp/__init__.py"  # holds the version: written last, put back last
+_MOUNT_POINT_TAG = 0xA0000003  # Windows IO_REPARSE_TAG_MOUNT_POINT: a junction or a mounted drive
+
+
+def _init_last(rels: list[str]) -> list[str]:
+    return [r for r in rels if r != INIT_FILE] + [r for r in rels if r == INIT_FILE]
 
 
 def _norm(path: Path | str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
+def _under(real: str, root: str) -> bool:
+    return real == root or real.startswith(root.rstrip(os.sep) + os.sep)
+
+
 def _inside(path: Path, roots: list[str]) -> bool:
     p = _norm(path)
-    return any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+    return any(_under(p, r) for r in roots)
 
 
 def _keep_out(app_root: Path, data_dir: Path) -> list[str]:
     return [_norm(data_dir)] + [_norm(app_root / name) for name in KEEP_OUT]
+
+
+def _is_junction(path: str) -> bool:
+    """Windows junctions (``mklink /J``) aren't links to os.path.islink."""
+    check = getattr(os.path, "isjunction", None)  # Python 3.12+
+    if check is not None:
+        return check(path)
+    try:
+        return getattr(os.lstat(path), "st_reparse_tag", 0) == _MOUNT_POINT_TAG
+    except OSError:
+        return False
+
+
+def _mount_points() -> set[str]:
+    """Linux: every mount point. A bind mount from the same disk looks like a plain
+    folder otherwise (os.path.ismount only sees a change of disk)."""
+    try:
+        with open("/proc/self/mountinfo", "rb") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return set()
+    points = set()
+    for line in lines:
+        fields = line.split(b" ")
+        if len(fields) > 4:
+            raw = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), fields[4])
+            points.add(os.path.normcase(os.fsdecode(raw)))
+    return points
+
+
+class _Fence:
+    """Where an install may write and delete: inside the app folder, outside data/, .venv,
+    venv and .git, and never through a link, a junction or a mount point (a folder there
+    could be the user's own files somewhere else)."""
+
+    def __init__(self, app_root: Path, data_dir: Path):
+        self.root = _norm(app_root)
+        self.keep_out = _keep_out(app_root, data_dir)
+        self.mounts = _mount_points()
+
+    def foreign(self, path: Path) -> bool:
+        p = str(path)
+        if os.path.islink(p) or _is_junction(p) or os.path.ismount(p):
+            return True
+        real = _norm(p)
+        return (real in self.mounts and real != self.root) or not _under(real, self.root) \
+            or any(_under(real, k) for k in self.keep_out)
 
 
 def _same_bytes(path: Path, data: bytes) -> bool:
@@ -440,27 +558,61 @@ def _same_bytes(path: Path, data: bytes) -> bool:
         return False
 
 
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
 def plan_install(bundle: Bundle, app_root: Path, data_dir: Path) -> Plan:
     """Compare the bundle with the app folder. Reads the app's files, changes nothing."""
-    keep_out = _keep_out(app_root, data_dir)
+    fence = _Fence(app_root, data_dir)
     plan = Plan()
     new_dirs: set[str] = set()
+    kept: set[tuple[int, int]] = set()  # the files the release has (whatever case the disk gives their names)
+    listings: dict[Path, list[str]] = {}
+
+    def disk_name(target: Path) -> str:
+        """The name the disk has for an existing file: on Windows and macOS it can differ
+        from ``target``'s in case."""
+        if target.parent not in listings:
+            try:
+                listings[target.parent] = os.listdir(target.parent)
+            except OSError:
+                listings[target.parent] = []
+        names = listings[target.parent]
+        if target.name in names:
+            return target.name
+        same = [n for n in names if n.casefold() == target.name.casefold()]
+        return same[0] if len(same) == 1 else target.name
+
     try:
         with zipfile.ZipFile(bundle.path) as zf:
             for rel, info in sorted(bundle.files.items()):
                 target = app_root / rel
-                if _inside(target, keep_out):
+                if _inside(target, fence.keep_out):
                     continue
                 parts = rel.split("/")
                 for i in range(1, len(parts)):
                     folder = app_root.joinpath(*parts[:i])
-                    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+                    if folder.is_symlink() or (folder.exists() and (not folder.is_dir() or fence.foreign(folder))):
                         raise UpdateError(f"{'/'.join(parts[:i])} is in the way of the new files")
                     if not folder.exists():
                         new_dirs.add("/".join(parts[:i]))
                 if target.is_symlink() or (target.exists() and not target.is_file()):
                     raise UpdateError(f"{rel} is in the way of the new files")
                 if target.exists():
+                    old_name = disk_name(target)
+                    if old_name != target.name:  # only the case changes: remove the old name first
+                        plan.renamed.append("/".join(parts[:-1] + [old_name]))
+                        plan.added.append(rel)
+                        plan.write.append(rel)
+                        continue
+                    ident = _identity(target)
+                    if ident:
+                        kept.add(ident)
                     if _same_bytes(target, zf.read(info)):
                         plan.unchanged += 1
                         continue
@@ -469,20 +621,26 @@ def plan_install(bundle: Bundle, app_root: Path, data_dir: Path) -> Plan:
                 plan.write.append(rel)
     except (zipfile.BadZipFile, OSError) as exc:
         raise UpdateError(f"Couldn't read the files: {getattr(exc, 'strerror', None) or exc}") from None
+    plan.write = _init_last(plan.write)
     plan.dirs_added = sorted(new_dirs, key=lambda d: (d.count("/"), d))
     folded = {rel.casefold() for rel in bundle.files}
+    renamed = set(plan.renamed)
     for top in STALE_DIRS:
         base = app_root / top
-        if base.is_symlink() or not base.is_dir():
+        if not base.is_dir() or fence.foreign(base):
             continue
-        for folder, dirs, names in os.walk(base):  # never follows links to folders
-            dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not os.path.islink(os.path.join(folder, d))
-                             and not _inside(Path(folder, d), keep_out))
+        for folder, dirs, names in os.walk(base):  # links, junctions and mounts are never followed
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not fence.foreign(Path(folder, d)))
             for name in sorted(names):
                 path = Path(folder, name)
                 rel = path.relative_to(app_root).as_posix()
-                if rel.casefold() not in folded and not path.is_symlink() and not _inside(path, keep_out):
-                    plan.delete.append(rel)
+                if rel in bundle.files or rel in renamed or path.is_symlink() or not path.is_file() \
+                        or not _under(_norm(path), fence.root) or _inside(path, fence.keep_out):
+                    continue
+                ident = _identity(path)
+                if ident in kept if ident else rel.casefold() in folded:
+                    continue  # the same file as one the release has, its name cased differently
+                plan.delete.append(rel)
     return plan
 
 
@@ -564,12 +722,13 @@ def make_backup(plan: Plan, app_root: Path, updates_dir: Path, old_version: str,
         files = backup / "files"
         added = set(plan.added)
         replaced = [rel for rel in plan.write if rel not in added]
-        for rel in replaced + plan.delete:
+        deleted = plan.renamed + plan.delete
+        for rel in replaced + deleted:
             dst = files / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(app_root / rel, dst)
         write_json(backup / "backup.json", {"from": old_version, "to": new_version, "created": now_iso(),
-                                            "replaced": replaced, "deleted": plan.delete, "added": plan.added,
+                                            "replaced": replaced, "deleted": deleted, "added": plan.added,
                                             "dirs_added": plan.dirs_added})
     except OSError as exc:
         shutil.rmtree(backup, ignore_errors=True)
@@ -584,9 +743,10 @@ class InstallFailed(Exception):
 
 
 def apply_install(bundle: Bundle, plan: Plan, app_root: Path, backup_files: Path) -> None:
-    """Write the new files, then delete the stale ones. On any error, put back what was
-    done so far from the backup and raise InstallFailed (``restored`` False if even
-    that failed: main.py tries again at the next start)."""
+    """Remove the old names of renamed files, write the new files (the version last),
+    then delete the stale ones. On any error, put back what was done so far from the
+    backup and raise InstallFailed (``restored`` False if even that failed: main.py
+    tries again at the next start)."""
     written: list[str] = []
     deleted: list[str] = []
     made: list[str] = []
@@ -597,7 +757,11 @@ def apply_install(bundle: Bundle, plan: Plan, app_root: Path, backup_files: Path
                 doing = f"create the folder {rel}"
                 os.mkdir(app_root / rel)
                 made.append(rel)
-            for rel in plan.write:
+            for rel in plan.renamed:  # Windows / macOS: else the new name would keep the old case
+                doing = f"rename {rel}"
+                _remove(app_root / rel)
+                deleted.append(rel)
+            for rel in _init_last(plan.write):
                 doing = f"write {rel}"
                 info = bundle.files[rel]
                 executable = info.create_system == 3 and bool((info.external_attr >> 16) & 0o100)
@@ -614,18 +778,16 @@ def apply_install(bundle: Bundle, plan: Plan, app_root: Path, backup_files: Path
         log.warning("Install failed at %s; putting the old files back", current, exc_info=True)
         added = set(plan.added)
         problems = 0
-        for rel in reversed(written):
+        # New files go first (a renamed file's new name is the old one's on Windows), the
+        # version file last.
+        undo = [rel for rel in reversed(written) if rel in added] + \
+            _init_last([rel for rel in reversed(written) if rel not in added] + deleted)
+        for rel in undo:
             try:
                 if rel in added:
                     _remove(app_root / rel)
                 else:
                     _copy_back(backup_files / rel, app_root / rel)
-            except OSError:
-                log.exception("Could not put back %s", rel)
-                problems += 1
-        for rel in deleted:
-            try:
-                _copy_back(backup_files / rel, app_root / rel)
             except OSError:
                 log.exception("Could not put back %s", rel)
                 problems += 1
@@ -1006,7 +1168,18 @@ class Updater:
             return None
         old, new = str(pending.get("from") or "?"), str(pending.get("to") or "?")
         state = pending.get("state")
-        if state == "installed" and self.current == new:
+        if state in ("installing", "restoring"):
+            # main.py couldn't put the old files back before this start (it said why in the
+            # console). It tries again at every start, so this isn't done: keep the backup.
+            message = (f"The update to {new} didn't work and some of {old}'s files couldn't be put back yet. "
+                       "MonitorApp tries again the next time it starts. If this keeps happening, download "
+                       "MonitorApp again from GitHub; your data folder is kept.")
+            self._log("error", message)
+            self._set_result(False, old, new, message)
+            self.publish()
+            return dict(self._cache["last_result"])
+        if state == "installed" and parse_version(self.current) is not None \
+                and parse_version(self.current) == parse_version(new):
             ok, message = True, f"Updated to {new}"
             self._log("info", f"Updated MonitorApp from {old} to {new}")
         elif state == "rolled_back":

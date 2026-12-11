@@ -152,11 +152,27 @@ def _lock_after_update(data_dir: Path, wait: float = 20.0):
     return lock
 
 
-def _start_again(argv: list[str]) -> int:
+def _restart_args(argv: list[str], data_dir: Path) -> list[str]:
+    """The same arguments for the next copy, with the data folder as an absolute path
+    (the copy starts in the app folder, where a relative one would mean another folder)
+    and --after-update. main.py has the same for its crash guard."""
+    out: list[str] = []
+    skip = False
+    for arg in argv:
+        name = arg.split("=", 1)[0]
+        if skip:
+            skip = False
+        elif len(name) >= 3 and "--data-dir".startswith(name):  # argparse takes --data for --data-dir too
+            skip = "=" not in arg
+        elif arg != "--after-update":
+            out.append(arg)
+    return [*out, "--data-dir", str(data_dir), "--after-update"]
+
+
+def _start_again(argv: list[str], data_dir: Path) -> int:
     """Restart without a launcher (py main.py): start a new copy, detached from this
     one, which waits for this one to quit."""
-    cmd = [sys.executable, str(APP_ROOT / "main.py"), *[a for a in argv if a != "--after-update"],
-           "--after-update"]
+    cmd = [sys.executable, str(APP_ROOT / "main.py"), *_restart_args(argv, data_dir)]
     kwargs: dict = {"cwd": str(APP_ROOT), "stdin": subprocess.DEVNULL}
     if sys.platform == "win32":  # its own console window, like the one it replaces
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | \
@@ -265,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             h.close()
         lock.close()
     if rc == RESTART_EXIT_CODE and os.environ.get("MONITORAPP_LAUNCHER") != "1":
-        return _start_again(argv)
+        return _start_again(argv, data_dir)
     return rc
 
 

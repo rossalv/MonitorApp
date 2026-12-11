@@ -134,6 +134,7 @@ class FakeGitHub:
         self.redirect: str | None = "{base}/codeload/{tag}"
         self.content_length = True
         self.cut_off = False
+        self.drip: float = 0.0  # > 0: send the zip 200 bytes at a time, this many seconds apart
         self.hits: list[tuple[str, dict]] = []
         gh = self
 
@@ -145,6 +146,15 @@ class FakeGitHub:
                 for k, v in headers.items():
                     self.send_header(k, v)
                 self.end_headers()
+                if gh.drip and len(body) > 200:
+                    for i in range(0, len(body), 200):
+                        try:
+                            self.wfile.write(body[i:i + 200])
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        time.sleep(gh.drip)
+                    return
                 self.wfile.write(body)
 
             def log_message(self, *args) -> None:
@@ -235,6 +245,7 @@ def install_and_wait(u: upd.Updater, version: str = "1.2.0") -> dict:
     ("v1.2.0", (1, 2, 0)), ("1.2.0", (1, 2, 0)), ("v10.0.12", (10, 0, 12)),
     ("1.2", None), ("v1.2.0-beta", None), ("1.2.0rc1", None), ("V1.2.0", None), (" 1.2.0", None),
     ("latest", None), ("", None), (None, None), (120, None),
+    ("v\uff11.\uff12.\uff10", None), ("\u0661.2.0", None),  # fullwidth / Arabic-Indic digits are digits to \d
 ])
 def test_parse_version(text, expected):
     assert upd.parse_version(text) == expected
@@ -482,6 +493,14 @@ def symlink(name: str) -> zipfile.ZipInfo:
     (f"{TOP}/monitorapp/com1.py", "reserved"),
     (f"{TOP}/LPT9", "reserved"),
     (f"{TOP}/aux/x.py", "reserved"),
+    (f"{TOP}/monitorapp/nul .txt", "reserved"),  # Windows opens the device for these too
+    (f"{TOP}/monitorapp/CON .py", "reserved"),
+    (f"{TOP}/docs/com1 .log", "reserved"),
+    (f"{TOP}/docs/Lpt\u00b3.md", "reserved"),
+    (f"{TOP}/conout$.txt", "reserved"),
+    (f"{TOP}/VENV~1/Lib/site-packages/sitecustomize.py", "short name"),  # 8.3 alias of .venv
+    (f"{TOP}/GIT~1/hooks/post-merge", "short name"),
+    (f"{TOP}/monitorapp/APP~1.PY", "short name"),
     (f"{TOP}/docs/notes.", "dot or space"),
     (f"{TOP}/docs/notes ", "dot or space"),
     (f"{TOP}/docs /x.md", "dot or space"),
@@ -502,6 +521,35 @@ def test_a_zip_with_a_dangerous_name_is_refused(tmp_path, name, why):
     assert str(exc.value).startswith("The download doesn't look like a MonitorApp release")
 
 
+def test_names_that_only_look_reserved_are_fine(tmp_path):
+    names = ["monitorapp/console.py", "monitorapp/nullable.py", "docs/auxiliary.md", "docs/com10.md",
+             "docs/con-test.md", "docs/a~b.md", "tests/test_~x.py"]
+    bundle = upd.check_zip(zip_file(tmp_path, make_zip({**NEW, **{n: b"# ok\n" for n in names}})), "1.2.0")
+    assert set(names) <= set(bundle.files)
+
+
+@pytest.mark.parametrize("rel, source, where", [
+    ("main.py", OLD["main.py"] + b"print((\n", "main.py, line 2"),
+    ("monitorapp/app.py", b"def main(argv=None):\nreturn 0\n", "monitorapp/app.py, line 2"),
+    ("monitorapp/monitors/new_store.py", b"x = 1\x00\n", "monitorapp/monitors/new_store.py"),
+    ("monitorapp/deep.py", b"x = " + b"(" * 300 + b")" * 300 + b"\n", "monitorapp/deep.py"),
+])
+def test_a_release_with_python_this_python_cannot_compile_is_refused(tmp_path, rel, source, where):
+    """A typo, or syntax of a newer Python: it would fail at the restart, maybe in main.py
+    itself, where the crash guard is. Compiled, never run."""
+    with pytest.raises(upd.UpdateError) as exc:
+        upd.check_zip(zip_file(tmp_path, make_zip({**NEW, rel: source})), "1.2.0")
+    assert str(exc.value).startswith(f"Version 1.2.0 has a file this PC's Python can't run ({where}")
+
+
+def test_python_that_compiles_is_never_run_and_tests_are_not_compiled(tmp_path):
+    marker = tmp_path / "ran"
+    files = {**NEW, "monitorapp/app.py": f"open({str(marker)!r}, 'w').write('x')\n".encode(),
+             "tests/test_fixture.py": b"this is not python (a test fixture)\n"}
+    assert upd.check_zip(zip_file(tmp_path, make_zip(files)), "1.2.0").version == "1.2.0"
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("missing", upd.REQUIRED_FILES)
 def test_a_zip_without_a_file_monitorapp_needs_is_refused(tmp_path, missing):
     files = {k: v for k, v in NEW.items() if k != missing}
@@ -514,7 +562,15 @@ def test_a_zip_without_a_file_monitorapp_needs_is_refused(tmp_path, missing):
     (init_py("1.1.0"), "version 1.1.0, not 1.2.0"),
     (b"# __version__ = '1.2.0'\n", "version ?, not 1.2.0"),
     (b"import os\n__version__ = os.environ['V']\n", "version ?, not 1.2.0"),
-    (b"\xff\xfe\x00", "damaged"),
+    (b"\xff\xfe\x00", "version ?, not 1.2.0"),
+    (init_py("v1.2.0"), "version ?, not 1.2.0"),  # main.py and after_start compare the plain text
+    (init_py("1.02.0"), "version ?, not 1.2.0"),
+    (init_py("\u0661.2.0"), "version ?, not 1.2.0"),
+    (init_py("1.2.0") + b'__version__ = "1.1.0"\n', "version ?, not 1.2.0"),  # the last one wins when run
+    (b'"""\n__version__ = "1.2.0"\n"""\n__version__ = "1.1.0"\n', "version 1.1.0, not 1.2.0"),
+    (b'__version__ = "1.2.0"\nif True:\n    __version__ = "1.1.0"\n', "version ?, not 1.2.0"),
+    (b'__version__ = "1.2.0"\nglobals().update(x=1)\nfrom os import sep as __version__\n', "version ?"),
+    (b'__version__: str = "1.2.0"\n', "version ?, not 1.2.0"),
 ])
 def test_the_version_inside_must_be_the_tags(tmp_path, init, expected):
     with pytest.raises(upd.UpdateError, match=re.escape(expected)):
@@ -819,12 +875,12 @@ def guarded(tmp_path):
                            runs=lambda: json.loads(mark.read_text()) if mark.exists() else [])
 
 
-def run_main(g, *args, launcher: bool = True) -> subprocess.CompletedProcess:
+def run_main(g, *args, launcher: bool = True, cwd: Path | None = None) -> subprocess.CompletedProcess:
     env = dict(g.env)
     if not launcher:
         env.pop("MONITORAPP_LAUNCHER")
-    return subprocess.run([sys.executable, str(g.root / "main.py"), "--no-window", *args], cwd=g.root, env=env,
-                          capture_output=True, text=True, timeout=60)
+    return subprocess.run([sys.executable, str(g.root / "main.py"), "--no-window", *args], cwd=cwd or g.root,
+                          env=env, capture_output=True, text=True, timeout=60)
 
 
 def test_a_new_version_that_does_not_start_is_rolled_back_once(gh, guarded):
@@ -834,7 +890,7 @@ def test_a_new_version_that_does_not_start_is_rolled_back_once(gh, guarded):
     assert (guarded.root / "monitorapp" / "app.py").read_bytes() == BROKEN_APP
 
     proc = run_main(guarded)  # run.bat / run.sh start it again: 1.2.0 fails to import
-    assert proc.returncode == 3, proc.stderr  # ... so the launcher starts the old version again
+    assert proc.returncode == upd.RESTART_EXIT_CODE, proc.stderr  # ... so the launcher starts the old one again
     assert "boom: 1.2.0 is broken" in proc.stderr and guarded.runs() == []
     assert "MonitorApp 1.2.0 didn't start. Putting 1.1.0 back..." in proc.stdout
     assert tree(guarded.root, skip=("data/",)) == before
@@ -850,6 +906,54 @@ def test_a_new_version_that_does_not_start_is_rolled_back_once(gh, guarded):
                       "message": "Version 1.2.0 didn't start, so MonitorApp went back to 1.1.0."}
 
 
+def test_a_rollback_that_fails_partway_is_tried_again_at_every_start(gh, guarded):
+    """A file can't be put back yet (on Windows: held open by antivirus; here a folder is
+    in its place): pending.json stays "restoring", the version file is still the new
+    one's (it goes back last), and each start tries again until everything is back."""
+    gh.zips["v1.2.0"] = guarded.zip
+    before = tree(guarded.root, skip=("data/",))
+    install_and_wait(make_updater(guarded.root))
+    app_py = guarded.root / "monitorapp" / "app.py"
+    app_py.unlink()
+    (app_py / "held").mkdir(parents=True)  # can't be replaced
+
+    proc = run_main(guarded)
+    assert proc.returncode == 1 and "Putting 1.1.0 back" in proc.stdout and "tries again" in proc.stdout
+    assert proc.stderr.count("Traceback") == 1
+    state = pending(guarded.root)
+    assert state["state"] == "restoring"
+    assert state["message"] == "Version 1.2.0 didn't start, so MonitorApp went back to 1.1.0."
+    assert (guarded.root / "monitorapp" / "__init__.py").read_bytes() == init_py("1.2.0")
+    assert not list(guarded.root.rglob("*.restore-*.tmp"))
+
+    proc = run_main(guarded)  # still held: tried again, then the error, no loop
+    assert proc.returncode == 1 and proc.stdout.count("Putting 1.1.0 back") == 1
+    assert pending(guarded.root)["state"] == "restoring" and guarded.runs() == []
+
+    shutil.rmtree(app_py)  # let go
+    proc = run_main(guarded)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert [r["version"] for r in guarded.runs()] == ["1.1.0"]
+    assert tree(guarded.root, skip=("data/",)) == before
+    assert pending(guarded.root)["state"] == "rolled_back"
+    assert make_updater(guarded.root).after_start()["message"] == \
+        "Version 1.2.0 didn't start, so MonitorApp went back to 1.1.0."
+
+
+@pytest.mark.parametrize("state", ["installing", "restoring"])
+def test_an_unfinished_rollback_is_never_marked_done(gh, app_dir, state):
+    """The old files couldn't all be put back before this start: the app tells the user,
+    and keeps pending.json and the backup so that the next start tries again."""
+    gh.zips["v1.2.0"] = make_zip(NEW)
+    install_and_wait(make_updater(app_dir))
+    data = pending(app_dir)
+    (app_dir / "data" / "updates" / "pending.json").write_text(json.dumps({**data, "state": state}))
+    result = make_updater(app_dir, current="1.2.0").after_start()
+    assert result["ok"] is False and "couldn't be put back yet" in result["message"]
+    assert "tries again the next time it starts" in result["message"]
+    assert pending(app_dir)["state"] == state and (app_dir / "data" / "updates" / "backup-1.1.0").is_dir()
+
+
 def test_the_crash_guard_never_loops(guarded):
     (guarded.root / "monitorapp" / "app.py").write_bytes(BROKEN_APP)  # broken without an update
     proc = run_main(guarded)
@@ -861,14 +965,20 @@ def test_the_crash_guard_never_loops(guarded):
     assert (guarded.root / "monitorapp" / "app.py").read_bytes() == BROKEN_APP
 
 
-def test_without_a_launcher_the_old_version_is_started_detached(gh, guarded):
+@pytest.mark.parametrize("data_arg", ["--data-dir", "--data"])  # argparse takes a shortening too
+def test_without_a_launcher_the_old_version_is_started_detached(gh, guarded, tmp_path, data_arg):
+    """Started as "py main.py" from another folder, with a relative data folder: the
+    guard finds that folder, and the copy it starts (in the app folder) gets it as an
+    absolute path."""
     gh.zips["v1.2.0"] = guarded.zip
     install_and_wait(make_updater(guarded.root))
-    proc = run_main(guarded, "--port", "8999", launcher=False)
+    proc = run_main(guarded, "--port", "8999", data_arg, "app/data", launcher=False, cwd=tmp_path)
     assert proc.returncode == 0, proc.stderr
     runs = wait_for(guarded.runs, timeout=20)
     assert runs[0]["version"] == "1.1.0" and runs[0]["launcher"] is None
-    assert runs[0]["argv"] == ["--no-window", "--port", "8999", "--after-update"]
+    assert runs[0]["argv"] == ["--no-window", "--port", "8999", "--data-dir", str(guarded.data.resolve()),
+                               "--after-update"]
+    assert pending(guarded.root)["state"] == "rolled_back"
 
 
 def test_an_install_cut_off_halfway_is_undone_at_the_next_start(gh, guarded, monkeypatch):
@@ -1120,8 +1230,9 @@ sys.exit(code)
 
 @pytest.mark.skipif(os.name == "nt", reason="run.sh is for macOS / Linux")
 @pytest.mark.parametrize("shell", ["sh", "bash"])
-@pytest.mark.parametrize("codes, runs, rc", [("3,0", 2, 0), ("3,3,5", 3, 5), ("1", 1, 1), ("0", 1, 0)])
-def test_run_sh_starts_monitorapp_again_on_exit_code_3(tmp_path, shell, codes, runs, rc):
+@pytest.mark.parametrize("codes, runs, rc", [("75,0", 2, 0), ("75,75,5", 3, 5), ("1", 1, 1), ("0", 1, 0),
+                                             ("3", 1, 3), ("134", 1, 134)])  # abort(): Windows 3, POSIX 134
+def test_run_sh_starts_monitorapp_again_on_the_restart_code(tmp_path, shell, codes, runs, rc):
     if not shutil.which(shell):
         pytest.skip(f"no {shell}")
     root = tmp_path / "app"
@@ -1146,7 +1257,15 @@ def test_run_sh_starts_monitorapp_again_on_exit_code_3(tmp_path, shell, codes, r
     assert ("install" in pip) == (runs > 1)
 
 
-def test_run_bat_restarts_on_exit_code_3_on_one_line():
+def test_the_restart_code_is_the_same_everywhere_and_not_abort():
+    spec = importlib.util.spec_from_file_location("monitorapp_main", REPO_ROOT / "main.py")
+    main_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(main_mod)
+    assert main_mod.RESTART_EXIT_CODE == upd.RESTART_EXIT_CODE == app_mod.RESTART_EXIT_CODE == 75
+    assert '[ "$code" -eq 75 ]' in (REPO_ROOT / "run.sh").read_text()
+
+
+def test_run_bat_restarts_on_its_code_on_one_line():
     raw = (REPO_ROOT / "run.bat").read_bytes()
     assert raw.count(b"\r\n") == raw.count(b"\n") and raw.endswith(b"\r\n")  # CRLF everywhere
     lines = raw.decode("ascii").split("\r\n")
@@ -1156,7 +1275,7 @@ def test_run_bat_restarts_on_exit_code_3_on_one_line():
     assert len(run) == 1 and run[0] > start
     line = lines[run[0]]
     # Everything after Python is on its line, and it is only left by goto.
-    assert "if errorlevel 3 if not errorlevel 4 goto start" in line and "pause" in line
+    assert "(if errorlevel 75 if not errorlevel 76 goto start)" in line and "pause" in line
     assert line.rstrip().endswith("goto :eof")
     rest = [x for x in lines[run[0] + 1:] if x.strip()]
     assert rest[0] == ":nopython"  # reached only by goto
