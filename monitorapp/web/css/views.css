@@ -161,7 +161,10 @@
 .task-row .cell-actions .icon-btn-danger:hover { color: var(--red-text); background: var(--red-soft); }
 
 .bulk-bar { padding: 3px 3px 3px 12px; border-radius: 10px; background: var(--accent-softer); border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent); animation: rise-in .15s var(--ease); }
+.bulk-head, .bulk-actions { display: flex; align-items: center; gap: 8px; }
 .bulk-count { color: var(--accent-text); font-size: 12.5px; font-weight: 600; margin-right: 4px; white-space: nowrap; }
+/* Phone-only parts of the task list (phone.css): Select mode, card labels. */
+.select-toggle, .select-all-btn, .phone-label { display: none; }
 
 @container (max-width: 1040px) {
   .task-grid { grid-template-columns: 22px minmax(190px, 2.4fr) minmax(160px, 1.6fr) minmax(100px, 1fr) 92px 52px 148px; }
@@ -170,6 +173,12 @@
 @container (max-width: 940px) {
   .task-grid { grid-template-columns: 22px minmax(180px, 2.4fr) minmax(150px, 1.6fr) 90px 48px 140px; }
   .col-proxy { display: none; }
+}
+/* Tablets: Start/Stop and Edit stay in the row; Duplicate and Delete are in the task's details. */
+@container (max-width: 800px) {
+  .task-grid { grid-template-columns: 22px minmax(160px, 2.4fr) minmax(130px, 1.6fr) 48px 64px; }
+  .col-last { display: none; }
+  .task-row .cell-actions [data-action="duplicate"], .task-row .cell-actions [data-action="delete"] { display: none; }
 }
 
 /* =========================================================================================
@@ -624,6 +633,132 @@ a.alert-title:hover .alert-title-icon { color: var(--accent-text); }
 .shortcuts dt { justify-self: end; }
 .settings-danger { border-color: color-mix(in srgb, var(--red) 28%, var(--border)); }
 .settings-danger .settings-section-icon { background: var(--red-soft); color: var(--red-text); }
+
+/* Phone access (Settings on the PC) and This phone (Settings on a paired phone) */
+.input-port { max-width: 140px; }
+.remote-firewall { margin-top: 2px; text-wrap: pretty; }
+.remote-addresses { display: flex; flex-direction: column; gap: 8px; }
+.remote-address {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 6px 6px 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+}
+.addr-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 132px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.addr-kind .icon { color: var(--muted); }
+.addr-tailscale .icon { color: var(--accent-text); }
+.addr-url { flex: 1; min-width: 0; padding: 0; border: 0; background: none; font-size: 12.5px; overflow-wrap: anywhere; }
+.remote-address .btn { flex: none; }
+.remote-safety { margin: 0; }
+.remote-safety p { text-wrap: pretty; }
+.remote-pair-row { flex-wrap: wrap; }
+.device-list { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.device-row { display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 12px; min-width: 0; }
+.device-row + .device-row { border-top: 1px solid var(--border-subtle); }
+.device-icon { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 9px; background: var(--accent-soft); color: var(--accent-text); }
+.device-text { flex: 1; min-width: 0; }
+.device-name { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; min-width: 0; }
+.device-name > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-tag { flex: none; padding: 1px 7px; border-radius: 6px; background: var(--green-soft); color: var(--green-text); font-size: 11.5px; font-weight: 650; }
+.device-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--muted); font-size: 12.5px; }
+.device-meta .mono { font-size: 12px; }
+.device-empty { display: flex; align-items: center; gap: 8px; padding: 14px; color: var(--muted); font-size: 13px; }
+.this-phone-label > span { color: var(--accent-text); }
+
+/* "Pair a phone" dialog */
+.pair-dialog .modal-body { padding-bottom: 20px; }
+.pair-dialog-body { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
+.pair-network { align-self: stretch; }
+.pair-network .segment { flex: 1; }
+.pair-qr {
+  width: 100%;
+  max-width: 236px;
+  padding: 6px;
+  border-radius: var(--radius-lg);
+  background: #fff;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+.qr-code { display: block; width: 100%; height: auto; }
+.pair-network-note { font-size: 12.5px; margin-top: -4px; }
+.pair-url { display: flex; align-items: center; gap: 8px; max-width: 100%; }
+.pair-url code { min-width: 0; font-size: 12px; overflow-wrap: anywhere; text-align: left; }
+.pair-url .btn { flex: none; }
+.pair-code-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  align-self: stretch;
+  padding: 12px;
+  border-radius: var(--radius);
+  background: var(--raised);
+}
+.pair-code-label { color: var(--muted); font-size: 12.5px; }
+.pair-code { font: 650 30px/1.2 var(--font-mono); letter-spacing: .12em; color: var(--text); font-variant-numeric: tabular-nums; }
+.pair-code-gap { display: inline-block; width: .5em; }
+.pair-expires { color: var(--muted); font-size: 12.5px; }
+.pair-countdown { color: var(--text-2); font-weight: 600; }
+.pair-loading { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 180px; color: var(--muted); }
+.pair-done, .pair-expired { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 26px 8px 18px; }
+.pair-done-icon { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; background: var(--green-soft); color: var(--green-text); animation: rise-in .25s var(--ease); }
+.pair-done-title { font-size: 17px; }
+.pair-expired .icon { color: var(--amber-text); }
+
+/* =========================================================================================
+   Pairing screen (a phone that isn't paired yet)
+   ========================================================================================= */
+
+.pair-screen {
+  grid-column: 1 / -1;
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: max(28px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+.pair-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  max-width: 440px;
+  margin: auto 0;
+  padding: 26px 22px 22px;
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  animation: rise-in .3s var(--ease);
+}
+.pair-brand { display: flex; align-items: center; gap: 10px; font-size: 15.5px; font-weight: 700; letter-spacing: -.02em; }
+.pair-brand .logo-mark { border-radius: 11px; box-shadow: 0 2px 8px rgba(90, 70, 242, .35); }
+.pair-title { font-size: 22px; letter-spacing: -.02em; }
+.pair-notice { display: flex; gap: 8px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--amber-soft); color: var(--text-2); font-size: 13px; }
+.pair-notice .icon { flex: none; margin-top: 2px; color: var(--amber-text); }
+.pair-steps { margin: 0; padding-left: 20px; color: var(--text-2); font-size: 14px; line-height: 1.55; display: flex; flex-direction: column; gap: 6px; }
+.pair-steps strong { color: var(--text); }
+.pair-form { display: flex; flex-direction: column; gap: 16px; }
+.pair-code-input { height: 48px; font: 600 22px/1 var(--font-mono); letter-spacing: .14em; text-transform: uppercase; text-align: center; }
+.pair-code-input::placeholder { letter-spacing: .14em; color: var(--faint); opacity: .6; }
+.pair-submit { width: 100%; height: 48px; font-size: 15px; }
+.pair-hint { display: flex; gap: 10px; padding-top: 14px; border-top: 1px solid var(--border-subtle); color: var(--muted); font-size: 13px; line-height: 1.5; }
+.pair-hint .icon { flex: none; margin-top: 2px; color: var(--accent-text); }
+.pair-hint strong { color: var(--text-2); font-weight: 600; }
 
 /* =========================================================================================
    Narrower windows

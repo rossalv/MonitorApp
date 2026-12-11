@@ -1,9 +1,10 @@
 // MonitorApp UI entry point: builds the shell, keeps the store live and routes
 // between pages (#/tasks, #/activity, #/proxies, #/logs, #/settings).
+// On a phone that isn't paired yet (or any more) it shows the pairing screen instead.
 
-import { api, connectEvents } from './api.js';
+import { api, connectEvents, isNotPaired, onNotPaired } from './api.js';
 import { ALERT_LIMIT, store } from './store.js';
-import { h, hasOpenLayer, initUi, toast } from './ui.js';
+import { closeAllLayers, dismissToasts, h, hasOpenLayer, initUi, toast } from './ui.js';
 import { logoMark } from './icons.js';
 import { applyTheme } from './theme.js';
 import { desktopNotify, playChime } from './notify.js';
@@ -14,6 +15,7 @@ import { createProxiesView } from './views/proxies.js';
 import { createLogsView } from './views/logs.js';
 import { createSettingsView } from './views/settings.js';
 import { openTaskEditor } from './views/task-editor.js';
+import { createPairScreen } from './views/pair.js';
 
 const views = new Map();
 const scrollPositions = new Map();
@@ -27,7 +29,7 @@ const factories = {
   activity: () => createActivityView({ isActive: () => activeRoute === 'activity' && !document.hidden }),
   proxies: () => createProxiesView(),
   logs: () => createLogsView(),
-  settings: () => createSettingsView({ onQuit: showStopped }),
+  settings: () => createSettingsView({ onQuit: showStopped, onSignOut: signOut }),
 };
 
 function currentRoute() {
@@ -88,6 +90,7 @@ function startLive() {
       for (const [name, data] of replay) store.applyEvent(name, data);
     } catch (err) {
       syncing = false;
+      if (pairingShown || isNotPaired(err)) return; // a phone that was signed out: the pairing screen is up
       store.setConnection('reconnecting');
       setTimeout(resync, 2000);
       if (!store.ready) showBootError(err.message);
@@ -105,11 +108,14 @@ function startLive() {
     },
     onDown() {
       store.setConnection('reconnecting');
+      // The stream can't say why it failed: on a phone, it may have been signed out on
+      // the PC. Any API call tells (a 401 shows the pairing screen).
+      if (store.isRemote()) api.get('/api/settings').catch(() => {});
     },
   });
   // If the event stream can't open at all, still show the data.
   setTimeout(() => {
-    if (!store.ready) resync();
+    if (!store.ready && !pairingShown) resync();
   }, 2500);
 }
 
@@ -163,6 +169,51 @@ function showStopped() {
   document.title = 'MonitorApp has stopped';
 }
 
+// --- phones: pairing and signing out --------------------------------------------------------
+
+let shellBuilt = false;
+let pairingShown = false;
+let signingOut = false;
+
+/** reason: '' (first visit), 'signed-out' or 'removed' (unpaired on the PC). */
+function showPairing(reason = '') {
+  if (pairingShown) return;
+  pairingShown = true;
+  closeEvents?.();
+  closeEvents = null;
+  closeAllLayers();
+  dismissToasts(); // e.g. "Lost the connection…" from the stream the server just closed
+  document.getElementById('app').replaceChildren(createPairScreen({ reason, onPaired }));
+  document.title = 'Pair this phone · MonitorApp';
+}
+
+function onPaired() {
+  // Take the one-time code out of the address bar (and the history).
+  history.replaceState(null, '', `/${shellBuilt ? location.hash : ''}`);
+  if (shellBuilt) {
+    location.reload(); // the old views still hold the old session's state
+    return;
+  }
+  pairingShown = false;
+  buildShell();
+}
+
+/** "Sign out" on a phone: the server forgets this device and clears its cookie. */
+async function signOut() {
+  const id = store.client.device?.id;
+  if (!id) return;
+  signingOut = true;
+  try {
+    await api.del(`/api/remote/devices/${encodeURIComponent(id)}`);
+  } catch (err) {
+    if (!isNotPaired(err)) {
+      signingOut = false;
+      throw err;
+    }
+  }
+  showPairing('signed-out');
+}
+
 // --- keyboard -------------------------------------------------------------------------------
 
 function isTyping(target) {
@@ -170,7 +221,7 @@ function isTyping(target) {
 }
 
 function onShortcut(event) {
-  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !store.ready) return;
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !store.ready || pairingShown) return;
   if (isTyping(event.target) || hasOpenLayer()) return;
   if (event.key === 'n' || event.key === 'N') {
     event.preventDefault();
@@ -188,6 +239,20 @@ function onShortcut(event) {
 
 function boot() {
   initUi();
+  onNotPaired(() => showPairing(signingOut ? 'signed-out' : store.ready ? 'removed' : ''));
+  // One cheap call first: a phone that isn't paired gets a 401 and the pairing screen,
+  // instead of a dashboard that can't load. Anything else (the PC, or no answer yet):
+  // the normal start, which keeps retrying.
+  api.get('/api/settings').then(buildShell, (err) => {
+    if (!isNotPaired(err)) buildShell();
+  });
+}
+
+function buildShell() {
+  if (shellBuilt) return;
+  shellBuilt = true;
+  // A paired phone that opens a pairing link again just gets the app.
+  if (location.pathname !== '/') history.replaceState(null, '', `/${location.hash}`);
   sidebar = createSidebar();
   main = h('main', { class: 'main', id: 'main' }, bootScreen('Connecting to MonitorApp…'));
   document.getElementById('app').replaceChildren(sidebar.el, main);

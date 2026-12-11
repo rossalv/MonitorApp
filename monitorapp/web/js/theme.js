@@ -2,6 +2,8 @@
 // and mirrored in localStorage so theme-boot.js can paint the right theme at once.
 
 const STORAGE_KEY = 'monitorapp.theme';
+// The page background (--bg in base.css): phone browsers color their own bars with it.
+const BAR_COLORS = { dark: '#0b0d12', light: '#f6f7f9' };
 const root = document.documentElement;
 const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
 
@@ -19,6 +21,7 @@ function paint() {
   // Swap every color at once instead of letting each element animate on its own.
   root.classList.add('theme-switching');
   root.dataset.theme = next;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', BAR_COLORS[next]);
   requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-switching')));
 }
 

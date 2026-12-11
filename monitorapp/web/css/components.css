@@ -344,6 +344,7 @@ kbd {
 }
 .status-badge.is-ok { background: var(--green-soft); color: var(--green-text); }
 .status-badge.is-warn { background: var(--amber-soft); color: var(--amber-text); }
+.status-badge.is-bad { background: var(--red-soft); color: var(--red-text); }
 
 /* --- store type badge -------------------------------------------------------------------- */
 

@@ -2,22 +2,34 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- viewport-fit=cover: on phones the tab bar pads itself for the home indicator (env(safe-area-inset-*)). -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0d12">
+  <meta name="format-detection" content="telephone=no">
   <title>MonitorApp</title>
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <!-- Absolute paths: the page is also served at /pair (phone pairing link). -->
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.json">
+  <!-- "Add to Home Screen" on iPhone: icon, name and a full-screen app window. -->
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="MonitorApp">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <!-- Sets data-theme before the first paint so the page never flashes the wrong theme. -->
-  <script src="js/theme-boot.js"></script>
-  <link rel="stylesheet" href="css/base.css">
-  <link rel="stylesheet" href="css/components.css">
-  <link rel="stylesheet" href="css/layout.css">
-  <link rel="stylesheet" href="css/views.css">
-  <script type="module" src="js/app.js"></script>
+  <script src="/js/theme-boot.js"></script>
+  <link rel="stylesheet" href="/css/base.css">
+  <link rel="stylesheet" href="/css/components.css">
+  <link rel="stylesheet" href="/css/layout.css">
+  <link rel="stylesheet" href="/css/views.css">
+  <link rel="stylesheet" href="/css/phone.css">
+  <script type="module" src="/js/app.js"></script>
 </head>
 <body>
   <div id="app" class="app">
     <div class="boot-screen">
-      <img class="boot-logo" src="favicon.svg" alt="" width="44" height="44">
+      <img class="boot-logo" src="/favicon.svg" alt="" width="44" height="44">
       <p>Starting MonitorApp…</p>
     </div>
   </div>

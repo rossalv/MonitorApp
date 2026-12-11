@@ -5,7 +5,7 @@ import { alertKey, store } from '../store.js';
 import {
   confirmDialog, debounce, emptyState, h, pageHeader, relTime, replaceContent, setTip, toast, typeBadge, withBusy,
 } from '../ui.js';
-import { fmtNumber, intToHex, safeColor, safeImageUrl, safeUrl } from '../format.js';
+import { fmtNumber, intToHex, plural, safeColor, safeImageUrl, safeUrl } from '../format.js';
 import { icon } from '../icons.js';
 import { art } from '../art.js';
 
@@ -133,7 +133,7 @@ export function createActivityView({ isActive }) {
     clearBtn.hidden = total === 0;
     feed.hidden = visible === 0;
     noMatches.hidden = !(total > 0 && visible === 0);
-    countEl.textContent = visible === total ? `${fmtNumber(total)} alerts` : `${fmtNumber(visible)} of ${fmtNumber(total)}`;
+    countEl.textContent = visible === total ? plural(total, 'alert') : `${fmtNumber(visible)} of ${fmtNumber(total)}`;
   }
 
   function onAlerts({ added }) {
@@ -157,7 +157,7 @@ export function createActivityView({ isActive }) {
   async function clearAll() {
     const ok = await confirmDialog({
       title: 'Clear all alerts?',
-      message: `This removes ${fmtNumber(store.alerts.length)} alerts from Activity. Messages already sent to Discord stay there.`,
+      message: `This removes ${plural(store.alerts.length, 'alert')} from Activity. Messages already sent to Discord stay there.`,
       confirmLabel: 'Clear alerts',
       danger: true,
     });

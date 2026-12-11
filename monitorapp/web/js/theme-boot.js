@@ -9,4 +9,7 @@
     (pref !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
   document.documentElement.setAttribute('data-theme-pref', pref);
+  // Phone browsers color their own bars with this (keep in step with --bg in base.css and theme.js).
+  var meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', dark ? '#0b0d12' : '#f6f7f9');
 })();

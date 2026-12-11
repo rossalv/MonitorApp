@@ -51,6 +51,10 @@ export function fmtDateTime(ts) {
   return new Date(ts).toLocaleString([], { dateStyle: 'medium', timeStyle: 'medium' });
 }
 
+export function fmtDate(ts) {
+  return new Date(ts).toLocaleDateString([], { dateStyle: 'medium' });
+}
+
 export function isToday(ts) {
   const d = new Date(ts);
   const now = new Date();

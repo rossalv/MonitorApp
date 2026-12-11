@@ -9,6 +9,7 @@ import { msToSeconds, plural, safeImageUrl } from '../format.js';
 import { icon, logoMark } from '../icons.js';
 import { applyTheme, onThemeChange } from '../theme.js';
 import { notificationPermission, notificationsSupported, playChime, requestNotificationPermission } from '../notify.js';
+import { createPhoneAccessSection, createThisPhoneSection } from './phone-access.js';
 
 const HTTP_CLIENTS = [
   { value: 'auto', label: 'Automatic (recommended)' },
@@ -19,8 +20,9 @@ const FINGERPRINT_LABELS = { chrome: 'Chrome', edge: 'Edge', safari: 'Safari', f
 // Same pattern as is_discord_webhook() on the server.
 const DISCORD_WEBHOOK = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api(?:\/v\d+)?\/webhooks\/\d+\/[\w-]+\/?(?:\?.*)?$/;
 
-export function createSettingsView({ onQuit }) {
+export function createSettingsView({ onQuit, onSignOut }) {
   const syncers = []; // re-read values from store.settings after any change
+  const remote = store.isRemote(); // a paired phone: no Quit, no phone access management
 
   async function save(patch) {
     try {
@@ -43,13 +45,18 @@ export function createSettingsView({ onQuit }) {
   function boundInput(key, { type = 'text', placeholder = '', toValue = (v) => v.trim(), fromValue = (v) => v ?? '', attrs = {} } = {}) {
     const id = uid(`setting-${key}`);
     const input = h('input', { id, type, class: 'input', placeholder, autocomplete: 'off', spellcheck: 'false', ...attrs });
-    input.addEventListener('change', () => {
+    // The value last sent: until its reply arrives, store.settings still has the one before.
+    let sending;
+    input.addEventListener('change', async () => {
       const value = toValue(input.value);
       if (value === null) {
         sync(true);
         return;
       }
-      if (value !== store.settings[key]) save({ [key]: value });
+      if (value === (sending === undefined ? store.settings[key] : sending)) return;
+      sending = value;
+      await save({ [key]: value });
+      if (sending === value) sending = undefined;
     });
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') input.blur(); // commits through 'change'
@@ -63,15 +70,19 @@ export function createSettingsView({ onQuit }) {
 
   function boundSwitch(key, { onBeforeEnable = null, label = '' } = {}) {
     const sw = switchControl({ label });
+    // An update that arrives while this switch is saving (another setting's event) must not flip it back.
+    let saving = false;
     sw.input.addEventListener('change', async () => {
       const on = sw.input.checked;
       if (on && onBeforeEnable && !(await onBeforeEnable())) {
         sw.input.checked = false;
         return;
       }
-      save({ [key]: on });
+      saving = true;
+      try { await save({ [key]: on }); } finally { saving = false; }
+      sw.input.checked = Boolean(store.settings[key]);
     });
-    syncers.push(() => { sw.input.checked = Boolean(store.settings[key]); });
+    syncers.push(() => { if (!saving) sw.input.checked = Boolean(store.settings[key]); });
     return sw;
   }
 
@@ -248,7 +259,7 @@ export function createSettingsView({ onQuit }) {
   if (!notificationsSupported()) notifySwitch.input.disabled = true;
 
   const appearance = section('sun', 'Appearance & alerts', 'How MonitorApp looks and gets your attention.',
-    row('Theme', 'System follows your Windows setting.', theme),
+    row('Theme', remote ? 'System follows this device’s light or dark setting.' : 'System follows your Windows setting.', theme),
     row('Alert sound', 'A soft chime for every new alert.',
       h('div', { class: 'input-row input-row-end' },
         h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onclick: playChime }, icon('volume', { size: 14 }), 'Preview'),
@@ -286,21 +297,26 @@ export function createSettingsView({ onQuit }) {
       }
     });
   });
-  const danger = section('power', 'Quit', '',
+  const danger = remote ? null : section('power', 'Quit', '',
     row('Quit MonitorApp', 'Stops every monitor and shuts down the app.', quitBtn, { inline: true }));
-  danger.classList.add('settings-danger');
+  danger?.classList.add('settings-danger');
+
+  // --- Phone access (on the PC) / This phone (on a paired phone) ----------------------------
+  const phone = remote
+    ? createThisPhoneSection({ section, row, onSignOut })
+    : createPhoneAccessSection({ section, row, boundSwitch, boundInput });
 
   const el = h('section', { class: 'page page-settings', 'aria-label': 'Settings' },
     h('header', { class: 'page-header' }, h('div', { class: 'page-heading' },
       h('h1', { class: 'page-title' }, 'Settings'),
       h('p', { class: 'page-subtitle' }, 'Changes save automatically.'))),
-    h('div', { class: 'settings-stack' }, discord, monitoring, appearance, about, danger));
+    h('div', { class: 'settings-stack' }, remote ? phone.el : null, discord, monitoring, appearance, remote ? null : phone.el, about, danger));
 
   store.on('settings', () => sync());
   store.on('reset', () => sync());
   store.on('discord-health', updateWebhookNote);
   sync(true);
-  return { el };
+  return { el, onShow: () => phone.onShow?.() };
 }
 
 function section(iconName, title, description, ...rows) {

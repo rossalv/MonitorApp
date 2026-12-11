@@ -105,6 +105,13 @@ export async function bulkAction(action, ids = null) {
   try {
     const result = await api.post('/api/tasks/bulk', { action, ids: ids || undefined });
     if (action === 'delete' && ids) store.removeTasks(ids);
+    else if (action !== 'delete') {
+      // Show it at once (as one task's Start/Stop does); the server's own updates follow shortly.
+      for (const task of ids ? ids.map((id) => store.tasks.get(id)).filter(Boolean) : [...store.tasks.values()]) {
+        if (action === 'start' && !task.running) store.patchTask(task.id, { running: true, status: 'starting' });
+        if (action === 'stop' && task.running) store.patchTask(task.id, { running: false, status: task.status === 'idle' ? 'idle' : 'stopping' });
+      }
+    }
     const verb = { start: 'Started', stop: 'Stopped', delete: 'Deleted' }[action];
     toast(`${verb} ${plural(result.count, 'task')}`);
     return true;

@@ -1,0 +1,424 @@
+/* Phones (up to 760px wide): the sidebar becomes a bottom tab bar, tasks become cards,
+   dialogs and the drawer become full-screen sheets, and touch targets grow to 44px.
+   Desktop styles (above 760px) are untouched. Keep the breakpoint in sync with
+   PHONE_QUERY in js/ui.js. */
+
+/* No keyboard shortcuts to hint at on a touch screen. */
+@media (hover: none) and (pointer: coarse) {
+  .kbd-on-primary { display: none; }
+}
+
+@media (max-width: 760px) {
+  :root {
+    --page-pad: 16px;
+    --tabbar-h: 58px;
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  body { font-size: 14px; }
+
+  /* --- shell: page on top, tab bar at the bottom ------------------------------------------ */
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+  }
+  .main {
+    flex: 1;
+    min-height: 0;
+    order: 1;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+  .sidebar {
+    order: 2;
+    flex: none;
+    flex-direction: row;
+    align-items: stretch;
+    gap: 0;
+    padding: 0 env(safe-area-inset-right, 0px) var(--safe-bottom) env(safe-area-inset-left, 0px);
+    border-right: 0;
+    border-top: 1px solid var(--border);
+    background: color-mix(in srgb, var(--sidebar-bg) 94%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+  .brand, .sidebar-footer { display: none; }
+  .nav {
+    flex: 1;
+    flex-direction: row;
+    gap: 0;
+    margin: 0;
+    width: auto;
+    align-items: stretch;
+  }
+  .nav-item {
+    flex: 1 1 0;
+    min-width: 0;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    width: auto;
+    height: var(--tabbar-h);
+    padding: 6px 2px 5px;
+    border-radius: 0;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .01em;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .nav-item .icon { width: 22px; height: 22px; }
+  .nav-item:hover { background: transparent; }
+  .nav-item[aria-current="page"] { background: transparent; }
+  .nav-item[aria-current="page"]::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 28%;
+    right: 28%;
+    height: 2.5px;
+    border-radius: 0 0 3px 3px;
+    background: var(--accent);
+  }
+  .nav-label {
+    display: block;
+    flex: none;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1.2;
+  }
+  .nav-badge {
+    position: absolute;
+    top: 4px;
+    left: calc(50% + 5px);
+    right: auto;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    font-size: 10.5px;
+    line-height: 18px;
+    box-shadow: 0 0 0 2px var(--sidebar-bg);
+  }
+  .nav-dot { position: absolute; top: 8px; left: calc(50% + 8px); right: auto; box-shadow: 0 0 0 2px var(--sidebar-bg); }
+
+  /* --- pages --------------------------------------------------------------------------------- */
+  .page {
+    padding: 18px max(var(--page-pad), env(safe-area-inset-right, 0px)) 32px max(var(--page-pad), env(safe-area-inset-left, 0px));
+  }
+  .page-activity, .page-settings { margin-left: 0; }
+  .page-header { flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 16px; }
+  .page-heading { flex: 1 1 auto; min-width: 0; }
+  .page-title { font-size: 22px; }
+  .page-subtitle { font-size: 13px; }
+  .page-actions { flex-wrap: wrap; }
+
+  /* --- touch-sized controls --------------------------------------------------------------- */
+  .btn { height: 44px; padding: 0 16px; font-size: 14px; }
+  .btn-sm { height: 40px; padding: 0 13px; font-size: 13.5px; }
+  .btn-lg { height: 48px; }
+  .icon-btn, .icon-btn-sm { width: 44px; height: 44px; }
+  /* 16px text: iOS zooms into anything smaller when it gets focus. */
+  .input, .select { height: 44px; font-size: 16px; }
+  .textarea, .textarea-mono { height: auto; font-size: 16px; }
+  .search-box { width: 100%; }
+  .search-box .input { height: 44px; font-size: 16px; }
+  .select-sm { height: 44px; max-width: none; font-size: 16px; }
+  .input-reveal { width: 40px; height: 40px; }
+  .input-affix.has-suffix-button .input { padding-right: 48px; }
+  .chip { height: 38px; padding: 0 13px; font-size: 13.5px; }
+  .segment { height: 38px; font-size: 13.5px; }
+  .segmented-sm .segment { height: 36px; }
+  .switch { width: 50px; height: 30px; }
+  .switch-track::after { width: 26px; height: 26px; }
+  .switch input:checked + .switch-track::after { transform: translateX(20px); }
+  .checkbox { width: 22px; height: 22px; border-radius: 6px; }
+  .checkbox:checked::after { width: 11px; height: 6px; }
+  .link-btn { min-height: 32px; font-size: 13.5px; }
+  .syntax-chip { height: 32px; padding: 0 10px; font-size: 13px; }
+  .field-label { font-size: 14px; }
+  .field-help, .setting-help { font-size: 13px; }
+  .toolbar { gap: 10px; }
+  .chip-group { width: 100%; }
+  .toolbar-spacer { display: none; }
+
+  /* --- tasks ------------------------------------------------------------------------------------ */
+  /* The task list is what matters on a phone: page descriptions and stat details give way. */
+  .page-tasks .page-subtitle, .page-activity .page-subtitle, .page-proxies .page-subtitle, .page-logs .page-subtitle { display: none; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; }
+  .stat-card { gap: 2px; padding: 10px 12px; }
+  .stat-icon { width: 22px; height: 22px; }
+  .stat-value { margin-top: 2px; font-size: 21px; }
+  .stat-of { font-size: 14px; }
+  .stat-sub { display: none; font-size: 12px; }
+  .stat-card.is-alarm .stat-sub { display: block; }
+  .issue-banner { flex-wrap: wrap; }
+  .issue-banner .btn { margin-left: 30px; }
+  /* "Connect Discord": icon and title on one line, so the task list starts higher up. */
+  .setup-card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 10px 12px;
+    padding: 14px 14px 16px;
+    margin-bottom: 14px;
+  }
+  .setup-body { display: contents; }
+  .setup-icon { width: 36px; height: 36px; border-radius: 10px; }
+  .setup-icon .icon { width: 20px; height: 20px; }
+  .setup-title { grid-column: 2; padding-right: 40px; font-size: 15.5px; }
+  .setup-text, .setup-form, .setup-card .inline-result { grid-column: 1 / -1; }
+  .setup-text { padding-right: 0; }
+  .setup-form { flex-direction: column; margin-top: 2px; }
+  .setup-form .input { flex: none; }
+  .setup-form .btn { width: 100%; }
+  .setup-dismiss { top: 10px; right: 6px; }
+
+  .page-tasks .toolbar .toolbar-group:not(.bulk-bar) { width: 100%; }
+  .page-tasks .toolbar .toolbar-group:not(.bulk-bar) .btn { flex: 1; }
+  .select-toggle { display: inline-flex; }
+
+  /* The task list: one card per task. Tap a card for its details; the play/stop button
+     works in place. Edit, Duplicate and Delete are in the details sheet. */
+  .task-area { container-type: normal; }
+  .task-table { background: transparent; border: 0; box-shadow: none; border-radius: 0; overflow: visible; }
+  .task-head { display: none; }
+  .task-body { display: flex; flex-direction: column; gap: 10px; }
+  .task-area .task-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "task actions"
+      "status status"
+      "last alerts";
+    align-items: center;
+    gap: 8px 12px;
+    height: auto;
+    padding: 12px 10px 10px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-xs);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .task-area .task-row:last-child { border-bottom: 1px solid var(--border); }
+  .task-area .task-row:hover { background: var(--surface); }
+  .task-area .task-row:active { background: var(--hover); }
+  .task-area .task-row.is-selected { background: var(--accent-softer); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+  .task-area .task-row.is-error { border-color: color-mix(in srgb, var(--red) 35%, var(--border)); }
+  .task-area .task-row:focus-visible { outline-offset: 2px; border-radius: var(--radius-lg); }
+  .task-row .cell-check { display: none; }
+  .task-row .cell-task { grid-area: task; gap: 12px; }
+  .task-row .task-name { font-size: 15px; }
+  .task-row .task-target { font-size: 13px; }
+  .task-row .cell-status {
+    grid-area: status;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .task-row .pill { flex: none; height: 24px; font-size: 12.5px; }
+  .task-row .task-status-text { flex: 1; min-width: 0; font-size: 13px; }
+  .task-row .col-proxy, .task-row .col-delay { display: none; }
+  .task-row .col-last { display: flex; align-items: center; gap: 0; grid-area: last; font-size: 13px; color: var(--muted); }
+  .task-row .col-alerts { grid-area: alerts; justify-self: end; }
+  .task-row .alerts-count { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; padding-right: 6px; }
+  .task-row .alerts-count .phone-label { display: inline-flex; color: var(--faint); }
+  .task-row .alerts-count.has-alerts .phone-label { color: var(--accent-text); }
+  .task-row .phone-label { display: inline; white-space: pre; }
+  .task-row .cell-actions { grid-area: actions; align-self: start; }
+  .task-row .cell-actions .icon-btn:not(.btn-toggle) { display: none; }
+  .task-row .cell-actions .btn-toggle { width: 44px; height: 44px; border-radius: 12px; }
+
+  /* Select mode */
+  .page-tasks.is-selecting .task-area .task-row { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas:
+      "check task actions"
+      "check status status"
+      "check last alerts"; padding-left: 12px; }
+  .page-tasks.is-selecting .task-row .cell-check { display: flex; grid-area: check; align-self: center; padding-right: 2px; }
+  .page-tasks.is-selecting .task-row .cell-actions { visibility: hidden; }
+  .task-row.is-selected::before, .task-row.is-error::before { display: none; }
+
+  .bulk-bar {
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    bottom: calc(var(--tabbar-h) + var(--safe-bottom) + 10px);
+    z-index: 60;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px;
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+    box-shadow: var(--shadow-lg);
+  }
+  .bulk-head { justify-content: space-between; padding-left: 4px; }
+  .bulk-count { font-size: 14px; }
+  .select-all-btn { display: inline-flex; }
+  .bulk-actions .btn { flex: 1; padding: 0 8px; }
+  .bulk-actions .bulk-close { flex: none; }
+  /* Room under the last card for the floating bar. */
+  .page-tasks.is-selecting { padding-bottom: 150px; }
+
+  /* --- task editor, proxy dialogs, confirmations: sheets ------------------------------------- */
+  .modal-backdrop { padding: 0; place-items: end stretch; }
+  .modal {
+    max-width: none;
+    max-height: calc(100dvh - 24px);
+    border-radius: 18px 18px 0 0;
+    border-bottom: 0;
+    transform: translateY(24px);
+  }
+  .modal-sm { max-width: none; }
+  .modal-md, .modal-lg { height: 100dvh; max-height: 100dvh; border-radius: 0; border: 0; }
+  .modal-header { padding: max(14px, env(safe-area-inset-top, 0px)) 10px 12px 16px; align-items: center; }
+  .modal-title { font-size: 18px; }
+  .modal-close { margin: 0; }
+  .modal-body { padding: 4px 16px 20px; overscroll-behavior: contain; }
+  .modal-footer {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px 16px calc(12px + var(--safe-bottom));
+    border-radius: 0;
+  }
+  .modal-footer .btn { flex: 1 1 0; }
+  .modal-footer .footer-spacer { display: none; }
+  .modal-footer .footer-switch { flex-basis: 100%; min-height: 40px; font-size: 14px; }
+  .task-editor[data-step="form"] .modal-header { padding-bottom: 14px; }
+  .task-editor[data-step="form"] .modal-body { padding-top: 16px; }
+  .type-grid { grid-template-columns: 1fr; gap: 10px; }
+  .type-card { min-height: 76px; padding: 12px 40px 12px 12px; }
+  .field-row { grid-template-columns: 1fr; }
+  .field-number .input { max-width: none; }
+  .toggle-grid { grid-template-columns: 1fr; }
+  .toggle-tile { min-height: 52px; }
+  .advanced > summary { height: 48px; font-size: 14px; }
+  .advanced > .form-section-body { padding: 6px 12px 14px; }
+
+  /* Proxy tester results: one block per proxy instead of a wide table. */
+  .proxy-tester .table-scroll { overflow: auto; }
+  .proxy-tester .data-table thead { display: none; }
+  .proxy-tester .data-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 4px 10px;
+    padding: 9px 12px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .proxy-tester .data-table tr:first-child { border-top: 0; }
+  .proxy-tester .data-table td { padding: 0; border: 0; }
+  .proxy-tester .data-table td:nth-child(1) { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; }
+  .proxy-tester .data-table td:nth-child(5) { grid-column: 1 / -1; max-width: none; white-space: normal; overflow-wrap: anywhere; }
+  .proxy-tester .data-table td:nth-child(5):empty { display: none; }
+  .tester-row { flex-direction: column; }
+  .tester-row .btn { width: 100%; }
+
+  /* --- task details: a full-screen sheet ------------------------------------------------------------ */
+  .drawer { width: 100vw; border-left: 0; }
+  .drawer-header { padding: max(14px, env(safe-area-inset-top, 0px)) 8px 12px 16px; gap: 12px; }
+  .drawer-actions { flex-wrap: wrap; padding: 0 16px 14px; gap: 8px; }
+  .drawer-actions .btn { flex: 1 1 0; padding: 0 10px; }
+  .drawer-actions .footer-spacer { display: none; }
+  .drawer-body { padding: 0 16px calc(24px + var(--safe-bottom)); }
+  .mini-value { font-size: 14.5px; }
+  .detail-list { grid-template-columns: minmax(96px, auto) minmax(0, 1fr); }
+  .drawer-log .console { max-height: 260px; }
+
+  /* --- activity ------------------------------------------------------------------------------------ */
+  .page-activity .toolbar .select-sm, .page-logs .toolbar .select-sm { flex: 1 1 0; width: auto; min-width: 0; }
+  .toolbar-count { margin-left: auto; }
+  .alert-card { gap: 12px; padding: 12px; }
+  .alert-thumb { width: 64px; height: 64px; border-radius: 9px; }
+  .alert-title { font-size: 15px; }
+  .alert-top { flex-wrap: wrap; row-gap: 4px; }
+  .alert-meta { flex-wrap: wrap; row-gap: 2px; white-space: normal; }
+  .alert-meta .alert-task { flex: 1 1 100%; order: 5; }
+  .alert-meta .alert-task + .dot-sep { display: none; }
+  .field-chip { height: auto; min-height: 26px; padding: 3px 8px; }
+  .field-chip-value { max-width: none; white-space: normal; overflow-wrap: anywhere; }
+  .size-pill { height: 30px; padding: 0 10px; }
+  .pill-list { max-height: none; }
+  .field-block { flex-direction: column; gap: 4px; }
+  .link-chip { height: 32px; padding: 0 11px; }
+
+  /* --- proxies --------------------------------------------------------------------------------------- */
+  .proxy-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .callout { font-size: 13.5px; }
+
+  /* --- logs: time, level and task on one line, the message under them ------------------------------- */
+  .page-logs { padding-bottom: 14px; }
+  .console { font-size: 12px; }
+  .log-line {
+    grid-template-columns: auto auto minmax(0, 1fr);
+    grid-template-areas: "time level task" "msg msg msg";
+    gap: 0 10px;
+    padding: 5px 12px;
+  }
+  .log-line + .log-line { border-top: 1px solid var(--border-subtle); }
+  .log-time { grid-area: time; }
+  .log-level { grid-area: level; }
+  .log-task { grid-area: task; }
+  .log-msg { grid-area: msg; }
+  .console-compact .log-line { grid-template-columns: auto auto minmax(0, 1fr); grid-template-areas: "time level ." "msg msg msg"; gap: 0 10px; padding: 4px 12px; }
+  .jump-latest { height: 40px; padding: 0 16px; font-size: 13.5px; }
+
+  /* --- settings: label above the control; switches stay on the right ---------------------------------- */
+  .setting-row { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 16px; }
+  .setting-row.is-inline { grid-template-columns: minmax(0, 1fr) auto; gap: 14px; }
+  .settings-section-header { padding: 14px 16px; }
+  .setting-label label, .setting-label-text { font-size: 14.5px; }
+  .setting-control .input-affix, .setting-control > .select { max-width: none; }
+  .input-row { flex-wrap: wrap; }
+  .input-row > .input, .input-row > .select { flex: 1 1 200px; }
+  .input-row-end { flex-wrap: nowrap; }
+  .shortcuts { display: none; }
+  .about { padding: 16px; }
+  .command { flex-wrap: wrap; }
+  .command code { overflow-wrap: anywhere; }
+  .remote-address { flex-wrap: wrap; }
+  .addr-kind { min-width: 0; }
+  .addr-url { flex-basis: 100%; order: 3; }
+  .remote-address .btn { margin-left: auto; }
+  .device-row { flex-wrap: wrap; }
+  .this-phone .btn { white-space: nowrap; }
+
+  /* --- toasts: drop in at the top, full width. The bottom of a phone screen is busy (tab bar,
+     selection bar, sheet buttons) and a toast there would cover what the user taps next. ------- */
+  .toasts {
+    top: max(10px, env(safe-area-inset-top, 0px));
+    left: 10px;
+    right: 10px;
+    bottom: auto;
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .toast { min-width: 0; max-width: none; font-size: 14px; transform: translateY(-8px) scale(.98); }
+  .toast.is-in { transform: none; }
+  .toast.is-out { transform: translateY(-12px); }
+  .toast-close { width: 32px; height: 32px; }
+
+  /* --- pairing screen: no card chrome, the screen is the card ------------------------------------- */
+  .pair-screen { padding-top: max(20px, env(safe-area-inset-top, 0px)); }
+  .pair-card { margin: 0; padding: 8px 4px 12px; background: transparent; border: 0; box-shadow: none; }
+
+  /* --- boot / stopped screens ------------------------------------------------------------------------- */
+  .boot-screen, .stopped-screen { padding: 24px; }
+  .empty-state { padding: 36px 18px 40px; }
+  .empty-art { width: 180px; }
+  .empty-actions { flex-direction: column; align-self: stretch; }
+}
+
+/* Very narrow phones (iPhone SE, small Androids) */
+@media (max-width: 380px) {
+  .stats { gap: 8px; }
+  .stat-card { padding: 10px 11px; }
+  .stat-value { font-size: 20px; }
+  .nav-item { font-size: 10.5px; }
+  .drawer-actions .btn { font-size: 13.5px; }
+}

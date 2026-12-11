@@ -4,7 +4,7 @@
 import { api } from '../api.js';
 import { ALERT_LIMIT, store } from '../store.js';
 import {
-  emptyState, h, iconButton, pageHeader, relTime, setLabel, setRelTime, setStatusPill, setText, setTip, statusPill,
+  emptyState, h, iconButton, pageHeader, PHONE_QUERY, relTime, setLabel, setRelTime, setStatusPill, setText, setTip, statusPill,
   toast, typeBadge, withBusy,
 } from '../ui.js';
 import { fmtDuration, fmtNumber, isToday, plural, safeColor } from '../format.js';
@@ -44,25 +44,55 @@ export function createTasksView() {
   stopAll.addEventListener('click', () => withBusy(stopAll, () => bulkAction('stop')));
   const globalActions = h('div', { class: 'toolbar-group' }, startAll, stopAll);
 
+  // Phones have no checkbox column: "Select" turns taps on tasks into selecting them.
+  let selectMode = false;
+  const selectBtn = h('button', { type: 'button', class: 'btn btn-sm select-toggle', onclick: () => setSelectMode(true) },
+    icon('list-checks', { size: 14 }), 'Select');
+  globalActions.append(selectBtn);
   const selectedCount = h('span', { class: 'bulk-count' });
-  const bulkBar = h('div', { class: 'toolbar-group bulk-bar' },
-    selectedCount,
+  const selectAllBtn = h('button', { type: 'button', class: 'btn btn-sm select-all-btn', onclick: toggleSelectAll });
+  const bulkButtons = [
     h('button', { type: 'button', class: 'btn btn-sm', onclick: (e) => runBulk(e.currentTarget, 'start') }, icon('play', { size: 13 }), 'Start'),
     h('button', { type: 'button', class: 'btn btn-sm', onclick: (e) => runBulk(e.currentTarget, 'stop') }, icon('stop', { size: 13 }), 'Stop'),
     h('button', { type: 'button', class: 'btn btn-sm btn-danger-soft', onclick: (e) => runBulk(e.currentTarget, 'delete') }, icon('trash', { size: 13 }), 'Delete'),
-    iconButton('x', 'Clear selection', () => { selected.clear(); refreshSelection(); }, { className: 'icon-btn-sm' }));
+  ];
+  const bulkBar = h('div', { class: 'toolbar-group bulk-bar', role: 'toolbar', 'aria-label': 'Selected tasks' },
+    h('div', { class: 'bulk-head' }, selectedCount, selectAllBtn),
+    h('div', { class: 'bulk-actions' }, bulkButtons,
+      iconButton('x', 'Clear selection', () => {
+        selected.clear();
+        setSelectMode(false);
+        refreshSelection();
+      }, { className: 'icon-btn-sm bulk-close' })));
   const toolbar = h('div', { class: 'toolbar' },
     h('div', { class: 'search-box' }, icon('search', { size: 15 }), search),
     chips,
     h('div', { class: 'toolbar-spacer' }),
     globalActions, bulkBar);
 
+  function setSelectMode(on) {
+    selectMode = on;
+    el.classList.toggle('is-selecting', on);
+    if (!on) selected.clear();
+    refreshSelection();
+  }
+
+  function toggleSelectAll() {
+    const visibleIds = [...rows].filter(([, r]) => !r.el.hidden).map(([id]) => id);
+    const all = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id));
+    for (const id of visibleIds) {
+      if (all) selected.delete(id);
+      else selected.add(id);
+    }
+    refreshSelection();
+  }
+
   async function runBulk(button, action) {
     const ids = [...selected];
     const done = await withBusy(button, () => bulkAction(action, ids));
     if (done && action === 'delete') {
       selected.clear();
-      refreshSelection();
+      setSelectMode(false);
     }
   }
 
@@ -109,6 +139,12 @@ export function createTasksView() {
     if (!task) return;
     const action = event.target.closest('[data-action]')?.dataset.action;
     if (event.target.closest('.cell-check')) return; // checkbox handles itself
+    if (selectMode && PHONE_QUERY.matches) { // a tap selects, or unselects
+      if (selected.has(task.id)) selected.delete(task.id);
+      else selected.add(task.id);
+      refreshSelection();
+      return;
+    }
     if (action === 'toggle') toggleTask(task);
     else if (action === 'edit') openTaskEditor({ task });
     else if (action === 'duplicate') { if (event.detail <= 1) duplicateTask(task); } // a double-click makes one copy
@@ -132,14 +168,16 @@ export function createTasksView() {
   function createRow(task) {
     const refs = {
       check: h('input', { type: 'checkbox', class: 'checkbox' }),
-      name: h('div', { class: 'task-name' }),
-      target: h('div', { class: 'task-target' }),
+      // Their tooltips show only while the text is cut off (narrow windows cut more).
+      name: h('div', { class: 'task-name', dataset: { tipWhen: 'truncated' } }),
+      target: h('div', { class: 'task-target', dataset: { tipWhen: 'truncated' } }),
       pill: statusPill(task.status),
-      statusText: h('div', { class: 'task-status-text' }),
+      statusText: h('div', { class: 'task-status-text', dataset: { tipWhen: 'truncated' } }),
       proxy: h('div', { class: 'proxy-cell' }),
       delay: h('div', { class: 'num muted-2' }),
       last: relTime(null, 'muted-2'),
-      alerts: h('div', { class: 'num alerts-count' }),
+      alerts: h('span', { class: 'alerts-num' }),
+      alertsCell: h('div', { class: 'num alerts-count' }),
       toggle: h('button', { type: 'button', class: 'icon-btn btn-toggle', dataset: { action: 'toggle' } }),
       state: {},
     };
@@ -149,13 +187,14 @@ export function createTasksView() {
       h('div', { class: 'cell cell-status' }, refs.pill, refs.statusText),
       h('div', { class: 'cell col-proxy' }, refs.proxy),
       h('div', { class: 'cell col-delay' }, refs.delay),
-      h('div', { class: 'cell col-last' }, refs.last),
-      h('div', { class: 'cell col-alerts' }, refs.alerts),
+      h('div', { class: 'cell col-last' }, h('span', { class: 'phone-label' }, 'Last check '), refs.last),
+      h('div', { class: 'cell col-alerts' }, refs.alertsCell),
       h('div', { class: 'cell cell-actions' },
         refs.toggle,
         actionButton('edit', 'Edit'),
         actionButton('copy', 'Duplicate', 'duplicate'),
         actionButton('trash', 'Delete', 'delete', 'icon-btn-danger')));
+    refs.alertsCell.append(h('span', { class: 'phone-label' }, icon('bell', { size: 13 })), refs.alerts);
     rows.set(task.id, refs);
     updateRow(refs, task);
     return refs;
@@ -163,10 +202,10 @@ export function createTasksView() {
 
   function updateRow(refs, task) {
     setText(refs.name, task.name);
-    setTip(refs.name, task.name.length > 34 ? task.name : '');
+    setTip(refs.name, task.name);
     const target = subtitle(task);
     setText(refs.target, target);
-    setTip(refs.target, target.length > 40 ? target : '');
+    setTip(refs.target, target);
     refs.check.setAttribute('aria-label', `Select ${task.name}`);
     refs.el.setAttribute('aria-label', task.name);
 
@@ -176,7 +215,7 @@ export function createTasksView() {
     const line = statusLine(task);
     setText(refs.statusText, line);
     refs.statusText.classList.toggle('is-error', isError);
-    setTip(refs.statusText, line.length > 30 ? line : '');
+    setTip(refs.statusText, line);
     refs.el.classList.toggle('is-error', isError);
 
     const plist = store.proxyList(task.proxy_list_id);
@@ -191,7 +230,8 @@ export function createTasksView() {
     setText(refs.delay, `every ${fmtDuration(task.delay_ms)}`);
     setRelTime(refs.last, task.last_check, 'Never');
     setText(refs.alerts, fmtNumber(task.alerts));
-    refs.alerts.classList.toggle('has-alerts', task.alerts > 0);
+    refs.alertsCell.classList.toggle('has-alerts', task.alerts > 0);
+    refs.alertsCell.setAttribute('aria-label', plural(task.alerts, 'alert'));
 
     const running = Boolean(task.running);
     if (refs.state.running !== running) {
@@ -296,9 +336,12 @@ export function createTasksView() {
     selectAll.checked = visibleIds.length > 0 && selectedVisible === visibleIds.length;
     selectAll.indeterminate = selectedVisible > 0 && selectedVisible < visibleIds.length;
     const n = selected.size;
-    bulkBar.hidden = n === 0;
-    globalActions.hidden = n > 0;
-    setText(selectedCount, `${plural(n, 'task')} selected`);
+    bulkBar.hidden = n === 0 && !selectMode;
+    globalActions.hidden = n > 0 || selectMode;
+    setText(selectedCount, n || !selectMode ? `${plural(n, 'task')} selected` : 'Tap tasks to select them');
+    for (const button of bulkButtons) button.disabled = n === 0;
+    const allVisible = visibleIds.length > 0 && selectedVisible === visibleIds.length;
+    setText(selectAllBtn, allVisible ? 'Select none' : 'Select all');
     const tasks = store.orderedTasks();
     startAll.disabled = tasks.every((t) => t.running);
     stopAll.disabled = !tasks.some((t) => t.running);

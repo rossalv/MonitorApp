@@ -1,4 +1,8 @@
-// Talks to the local MonitorApp server: JSON API + Server-Sent Events.
+// Talks to the MonitorApp server: JSON API + Server-Sent Events.
+//
+// On a phone (the server's remote listener) every API call needs the device cookie
+// set by pairing: without it the server answers 401 {"error": "not_paired"}, and
+// the handler set with onNotPaired() shows the pairing screen.
 
 // The server refuses every API request without X-MonitorApp (reads too): other
 // websites can't send it, and neither can a monitor that a store redirects here.
@@ -10,6 +14,17 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
   }
+}
+
+let notPairedHandler = null;
+
+/** fn() runs whenever the server says this device isn't paired (a phone, signed out or removed). */
+export function onNotPaired(fn) {
+  notPairedHandler = fn;
+}
+
+export function isNotPaired(err) {
+  return err instanceof ApiError && err.status === 401;
 }
 
 async function request(method, path, body) {
@@ -30,6 +45,10 @@ async function request(method, path, body) {
   } catch {
     data = null;
   }
+  if (response.status === 401) {
+    notPairedHandler?.();
+    throw new ApiError('This phone isn’t paired with MonitorApp.', 401);
+  }
   if (!response.ok) {
     throw new ApiError(data?.error || `Something went wrong (HTTP ${response.status})`, response.status);
   }
@@ -44,7 +63,7 @@ export const api = {
 };
 
 const EVENT_NAMES = ['hello', 'tasks', 'tasks_removed', 'tasks_reordered', 'log', 'alert', 'alert_updated',
-  'alerts_cleared', 'settings', 'proxies', 'discord_health'];
+  'alerts_cleared', 'settings', 'proxies', 'discord_health', 'remote'];
 
 /**
  * Open the live event stream. `onEvent(name, data)` gets every event, including

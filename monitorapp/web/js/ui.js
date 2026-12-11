@@ -349,6 +349,12 @@ export function toast(message, { type = 'success', title = '', timeout, key = ''
   return handle;
 }
 
+/** Remove every toast at once, e.g. when the whole screen changes. */
+export function dismissToasts() {
+  keyedToasts.clear();
+  document.getElementById('toasts')?.replaceChildren();
+}
+
 // --------------------------------------------------------------------------------
 // Layers: modals and the drawer. Esc closes the top one; Tab stays inside the top one.
 // --------------------------------------------------------------------------------
@@ -357,6 +363,11 @@ const layers = [];
 
 export function hasOpenLayer() {
   return layers.length > 0;
+}
+
+/** Close every modal and the drawer (e.g. when a phone is signed out). */
+export function closeAllLayers() {
+  for (const layer of [...layers].reverse()) layer.close();
 }
 
 export function hasOpenModal() {
@@ -526,8 +537,9 @@ export function openDrawer({ className = '', label = 'Details', onClose = null }
 // Tooltips: one floating element for every [data-tip] in the page.
 // --------------------------------------------------------------------------------
 
-// Keep in sync with the sidebar breakpoint in layout.css.
-const RAIL_QUERY = window.matchMedia('(max-width: 1100px)');
+// Keep in sync with the breakpoints in layout.css (icon rail) and phone.css (bottom tab bar).
+const RAIL_QUERY = window.matchMedia('(max-width: 1100px) and (min-width: 761px)');
+export const PHONE_QUERY = window.matchMedia('(max-width: 760px)');
 
 function initTooltips() {
   const tip = h('div', { class: 'tooltip', role: 'tooltip' });
@@ -559,6 +571,8 @@ function initTooltips() {
     if (!text || !el.isConnected) return;
     // Nav labels only need a tooltip when the sidebar is collapsed to icons.
     if (el.dataset.tipWhen === 'rail' && !RAIL_QUERY.matches) return;
+    // Text that repeats itself as a tooltip only while it is cut off with an ellipsis.
+    if (el.dataset.tipWhen === 'truncated' && el.scrollWidth <= el.clientWidth + 1) return;
     target = el;
     tip.textContent = text;
     tip.classList.add('is-visible');
@@ -587,6 +601,11 @@ function initTooltips() {
   };
 
   document.addEventListener('pointerover', (event) => {
+    // A tap is a pointerover too: on touch screens a tooltip would stay up after the tap.
+    if (event.pointerType === 'touch') {
+      hide();
+      return;
+    }
     const el = event.target.closest?.('[data-tip]');
     if (el !== hovered) {
       restoreTitle(hovered);
