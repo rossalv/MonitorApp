@@ -27,6 +27,7 @@ More store types can be added as a single Python file: see [Adding a store type]
 - **Proxies**: named proxy lists (`host:port`, `host:port:user:pass`, `http://user:pass@host:port`, `socks5://…`), rotated per request with failing proxies benched for a minute, plus a built-in proxy tester.
 - **Activity**: every alert with its image, price, sizes and links, filterable, even without Discord set up.
 - **Logs**: live, filterable console for every task.
+- **Phone access**: control everything from your phone's browser (tasks, alerts, logs, settings) over your home Wi-Fi, or from anywhere with Tailscale, while the monitors keep running on the PC. Off until you turn it on; only phones you pair with a one-time QR code get in.
 - **Survives restarts**: tasks, settings and what each monitor has already seen are saved, so a restart never re-pings old products, and running tasks resume. Alerts still on their way to Discord when you quit are sent on the next start.
 - **Fewer blocks**: uses [`curl_cffi`](https://github.com/lexiforest/curl_cffi) to look like real Chrome to the store, which avoids most of the 429s plain Python gets. Without it, the app still runs.
 
@@ -56,6 +57,39 @@ its window again. You can also browse to the address shown in the console (norma
 Command-line options: `--port 8686`, `--data-dir PATH`, `--no-window` (server only),
 `--browser` (use a browser window even when pywebview is installed), `-v` (verbose).
 
+## Use it from your phone
+
+<img src="docs/screenshots/phone-tasks.png" alt="MonitorApp's Tasks page on an iPhone" width="260" align="right">
+
+Add, edit, start, stop, duplicate and delete tasks, and see alerts, logs and settings from
+your phone. The monitors keep running on the PC, so leave the PC on with MonitorApp open.
+
+1. On the PC, open **Settings → Phone access** and turn on **Allow phones to connect**.
+2. When Windows asks, allow Python on **Private networks**. Also make sure your Wi-Fi is set
+   to Private: Windows Settings → Network & internet → Wi-Fi → your network → **Private network**.
+   (Missed the question? Windows Security → Firewall & network protection → Allow an app
+   through firewall → tick **Private** for Python.)
+3. Click **Pair a phone** and scan the QR code with the phone's camera (the phone must be on
+   the same Wi-Fi), then tap **Pair**. You can also open the address shown on the PC and type
+   the 8-character code. A code works once, for 10 minutes.
+4. Add it to your Home Screen to open it like an app: on iPhone (Safari) **Share → Add to
+   Home Screen**, on Android (Chrome) **⋮ → Add to Home screen**.
+
+**Away from home:** install [Tailscale](https://tailscale.com/download) on the PC and on the
+phone and sign in to both with the same account. Then pair the phone with the **Tailscale**
+address (choose it above the QR code). It works wherever the phone is, as long as Tailscale
+is on.
+
+**Stay safe**
+
+- Only use it on your home Wi-Fi or with Tailscale, never on public Wi-Fi (cafés, hotels,
+  airports). On plain Wi-Fi the connection between the phone and the PC isn't encrypted;
+  Tailscale encrypts it.
+- Only paired phones can see or change anything. Remove phones you no longer use in
+  **Settings → Phone access → Paired phones** (a phone can also sign itself out in its own
+  Settings).
+- Turning phone access on or off, pairing and quitting can only be done on the PC.
+
 ## Tips
 
 - **Check interval**: without proxies, keep Shopify tasks at 30-60 s per store; Shopify
@@ -79,9 +113,12 @@ Command-line options: `--port 8686`, `--data-dir PATH`, `--no-window` (server on
 
 Everything lives in the `data/` folder next to `main.py`: `settings.json` (includes your
 webhook), `tasks.json`, `proxies.json`, `alerts.json`, `state/` (what each task has
-seen) and `logs/monitorapp.log`. To make a task forget what it has seen and record the store
+seen), `devices.json` (paired phones; it never holds anything a phone could sign in with)
+and `logs/monitorapp.log`. To make a task forget what it has seen and record the store
 again from scratch (without alerts), open it and press **Reset what this task has seen**.
-The dashboard only listens on `127.0.0.1`, so other devices on your network can't reach it.
+The PC's own dashboard only listens on `127.0.0.1`. Other devices on your network can't reach
+MonitorApp unless you turn on **Phone access**: then it also listens on your network on a
+second port (8676), and only phones you paired can use it.
 
 ## Development
 

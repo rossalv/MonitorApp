@@ -166,8 +166,12 @@ from 127.0.0.1 is remote too.
 
 On the phone listener the UI files (index.html, js, css, icons, manifest, and `/pair`,
 which is the app shell) are served to anyone, so an unpaired phone can show the pairing
-screen. Every `/api/*` request except `GET /api/ping` and `POST /api/pair` needs a paired
-device's cookie, or gets **401 `{"error": "not_paired"}`**; `X-MonitorApp` is required as
+screen. On both listeners a UI file is looked up by its URL in a list of the files in
+`web/` (`server.WebFiles`), never built from the request: a URL with a backslash, colon,
+`..` or hidden segment is a 404 before anything touches the disk (on Windows,
+`web / "\\\\host\\share"` would be a network share). Every `/api/*` request except
+`GET /api/ping` and `POST /api/pair` needs a paired device's cookie, or gets
+**401 `{"error": "not_paired"}`**; `X-MonitorApp` is required as
 on the PC, and writes need `Origin` to be exactly `http://<Host>`. The Host is not
 checked there: the cookie (`HttpOnly; SameSite=Strict`) is what stops DNS rebinding and
 CSRF. Responses carry the same `Cache-Control: no-store` and the CSP (with
@@ -179,8 +183,12 @@ code (from `secrets`), valid 10 minutes, single use, replacing any earlier one; 
 response has one `http://<address>:<port>/pair?code=...` URL per address (LAN first, then
 Tailscale) for the QR code. The code is never in `GET /api/remote`, the bootstrap, a log
 line or an event. The phone sends `POST /api/pair {code, name?}`: case, spaces and dashes
-don't matter, O/I/L read as 0/1, and the comparison is constant-time. Five wrong codes
-cancel the code. Success creates a device and sets
+don't matter, O/I/L read as 0/1, and the comparison is constant-time. Wrong codes are
+counted **per address**: after five from one address, that address can't use this code any
+more (not even the right one), but other phones still can, so a device on the network that
+sends wrong codes on purpose can't keep the owner from pairing. After 100 wrong codes in all
+(from at least 20 addresses) the code is cancelled; even then a guess has about a 1 in 10^10
+chance. A new code starts the counts again. Success creates a device and sets
 `monitorapp_device=<token>; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000` (no
 `Secure`: it is plain http on a private network; Tailscale encrypts its own traffic).
 Pairing, wrong codes, cancellations and expiry are logged.

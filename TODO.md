@@ -4,7 +4,7 @@ Things to add later, not right now. Add new ideas to the list as they come up.
 
 ## Planned
 
-### [ ] Remote control from my phone
+### [x] Remote control from my phone (done in v1.1.0: Settings → Phone access)
 
 Open MonitorApp on my phone to **add, delete, start and stop tasks** (and check
 status and recent alerts) while the monitors keep running on my PC.

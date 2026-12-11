@@ -684,6 +684,7 @@ a.alert-title:hover .alert-title-icon { color: var(--accent-text); }
 /* "Pair a phone" dialog */
 .pair-dialog .modal-body { padding-bottom: 20px; }
 .pair-dialog-body { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
+.pair-dialog-body > .inline-result { align-self: stretch; text-align: left; }
 .pair-network { align-self: stretch; }
 .pair-network .segment { flex: 1; }
 .pair-qr {
