@@ -110,16 +110,20 @@ def restore(data_dir: Path, pending: dict, root: Path = ROOT) -> None:
         raise ValueError("the update left no backup")
     backup = data_dir / "updates" / name
     manifest = json.loads((backup / "backup.json").read_text("utf-8"))
-    for rel in list(manifest["replaced"]) + list(manifest["deleted"]):
-        _put_back(backup / "files" / _safe(rel), root / _safe(rel))
-    for rel in manifest["added"]:
+    # Every path is checked before anything changes.
+    put_back = [_safe(rel) for rel in list(manifest["replaced"]) + list(manifest["deleted"])]
+    added = [_safe(rel) for rel in manifest["added"]]
+    dirs = [_safe(rel) for rel in manifest.get("dirs_added", [])]
+    for rel in put_back:
+        _put_back(backup / "files" / rel, root / rel)
+    for rel in added:
         try:
-            os.remove(root / _safe(rel))
+            os.remove(root / rel)
         except FileNotFoundError:
             pass
-    for rel in sorted(manifest.get("dirs_added", []), key=lambda d: d.count("/"), reverse=True):
+    for rel in sorted(dirs, key=lambda d: d.count("/"), reverse=True):
         try:
-            os.rmdir(root / _safe(rel))
+            os.rmdir(root / rel)
         except OSError:
             pass
 
