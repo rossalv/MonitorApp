@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import os
 import queue
 import re
 import socket
@@ -49,6 +50,47 @@ mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
 mimetypes.add_type("application/manifest+json", ".webmanifest")
+
+# A UI file's URL: plain names only. No backslash, colon, "..", hidden or empty segment:
+# on Windows those could name another drive or a network share (\\host\share).
+_WEB_PATH = re.compile(r"(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}){1,8}")
+
+
+class WebFiles:
+    """The UI files by URL path ("/js/app.js" -> its Path), read from the web folder
+    itself. A request only ever picks an entry, so nothing it sends is turned into a
+    file path. Re-read when a file name isn't found, at most every 2 s (a file added
+    while running)."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self._files: dict[str, Path] = {}
+        self._read_at = -1e9
+        self._lock = threading.Lock()
+
+    def get(self, url_path: str) -> Path | None:
+        if not _WEB_PATH.fullmatch(url_path):
+            return None
+        found = self._files.get(url_path)
+        looks_like_a_file = "." in url_path.rsplit("/", 1)[-1]
+        if found is None and looks_like_a_file and time.monotonic() - self._read_at > 2:
+            with self._lock:
+                self._files, self._read_at = self._scan(), time.monotonic()
+            found = self._files.get(url_path)
+        return found
+
+    def _scan(self) -> dict[str, Path]:
+        files = {}
+        for folder, dirs, names in os.walk(self.root):  # does not follow links to folders
+            for name in names:
+                path = Path(folder, name)
+                url = "/" + path.relative_to(self.root).as_posix()
+                if _WEB_PATH.fullmatch(url) and path.is_file():
+                    files[url] = path
+        return files
+
+
+WEB_FILES = WebFiles(WEB_DIR)
 
 NOT_PAIRED = {"error": "not_paired"}
 REMOTE_OPEN = {("GET", "/api/ping"), ("POST", "/api/pair")}  # the only API calls an unpaired phone may make
@@ -426,20 +468,22 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, path: str) -> None:
         if path in ("", "/"):
             path = "/index.html"
-        target = (WEB_DIR / path.lstrip("/")).resolve()
-        try:
-            target.relative_to(WEB_DIR)
-        except ValueError:
-            self._send(404, b"Not found", "text/plain")
-            return
-        if not target.is_file():
-            # Single-page app: unknown non-file paths get the app shell.
-            if "." not in path.rsplit("/", 1)[-1]:
-                target = WEB_DIR / "index.html"
-            else:
+        # Never build a file path from the request (security review: on Windows,
+        # WEB_DIR / "\\\\host\\share\\x" is a network share, which resolve() would open).
+        target = WEB_FILES.get(path)
+        if target is None:
+            # Single-page app: unknown non-file paths (/pair, /tasks) get the app shell.
+            if _WEB_PATH.fullmatch(path) and "." not in path.rsplit("/", 1)[-1]:
+                target = WEB_FILES.get("/index.html")
+            if target is None:
                 self._send(404, b"Not found", "text/plain")
                 return
-        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        try:
+            data = target.read_bytes()
+        except OSError:  # removed while running
+            self._send(404, b"Not found", "text/plain")
+            return
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript", "image/svg+xml", "application/json"):
             ctype += "; charset=utf-8"
         extra = {}
@@ -447,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
             extra["Content-Security-Policy"] = (
                 "default-src 'self'; img-src 'self' https: http: data:; style-src 'self' 'unsafe-inline'; "
                 "script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'")
-        self._send(200, target.read_bytes(), ctype, extra)
+        self._send(200, data, ctype, extra)
 
     def _events(self, client: Client) -> None:
         bus = self.app.engine.bus

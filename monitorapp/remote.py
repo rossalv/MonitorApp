@@ -36,7 +36,12 @@ CLEAR_COOKIE = f"{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
 CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford base32: no I, L, O, U
 CODE_LENGTH = 8
 PAIRING_TTL_S = 600
-MAX_PAIRING_FAILURES = 5
+# Wrong codes are counted per address, so a device on the network that sends wrong codes
+# on purpose can't cancel the code the owner is about to scan: after 5 it is the only one
+# that can't use this code any more. All addresses together get 100 tries; then the code
+# is cancelled. Even then a guess has a 100 in 32^8 (about 1 in 10^10) chance.
+MAX_PAIRING_FAILURES = 5  # per address
+MAX_PAIRING_GUESSES = 100  # all addresses together
 SEEN_EVERY_MS = 60_000  # last_seen / last_ip are saved at most once a minute per device
 NAME_MAX = 40
 PC_ONLY = "That can only be done on the PC"
@@ -212,7 +217,7 @@ class RemoteAccess:
         self._thread: threading.Thread | None = None
         self._error = ""
         self._closed = False
-        self._pairing: dict | None = None  # {code, expires_at, failures, timer}
+        self._pairing: dict | None = None  # {code, expires_at, failures: {ip: n}, guesses, timer}
         self._streams: dict[queue.Queue, str] = {}  # open /api/events of paired devices -> device id
         self._quiet_until = 0  # see pair()
 
@@ -337,7 +342,7 @@ class RemoteAccess:
     def start_pairing(self) -> dict:
         """A new single-use code (replacing any previous one), valid for 10 minutes."""
         code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
-        pairing: dict = {"code": code, "expires_at": now_ms() + PAIRING_TTL_S * 1000, "failures": 0}
+        pairing: dict = {"code": code, "expires_at": now_ms() + PAIRING_TTL_S * 1000, "failures": {}, "guesses": 0}
         pairing["timer"] = timer = threading.Timer(PAIRING_TTL_S, self._expire, args=(pairing,))
         timer.daemon = True
         with self._lock:
@@ -374,23 +379,29 @@ class RemoteAccess:
 
     def pair(self, code: Any, name: Any, ip: str) -> tuple[dict, str] | None:
         """Check a code typed or scanned on a phone. Right: the new device and its token
-        (the code is used up). Wrong: None; after 5 wrong codes the code is cancelled."""
+        (the code is used up). Wrong: None. After 5 wrong codes from one address, that
+        address can't use this code any more (not even the right one); other phones still
+        can. After 100 wrong codes in all, the code is cancelled."""
         given = normalize_code(code).encode()
+        left = 0
         with self._lock:
             pairing = self._pairing
             if pairing is not None and now_ms() >= pairing["expires_at"]:
                 pairing = None  # expired a moment ago; the timer ends it
             if pairing is None:
-                outcome, left = "none", 0
+                outcome = "none"
                 quiet = now_ms() < self._quiet_until
                 if not quiet:
                     self._quiet_until = now_ms() + 60_000
+            elif pairing["failures"].get(ip, 0) >= MAX_PAIRING_FAILURES:
+                outcome = "blocked"  # already told: say nothing more about this address
             elif hmac.compare_digest(given, pairing["code"].encode()):
-                outcome, left = "ok", 0
+                outcome = "ok"
             else:
-                pairing["failures"] += 1
-                left = MAX_PAIRING_FAILURES - pairing["failures"]
-                outcome = "wrong" if left > 0 else "cancel"
+                pairing["failures"][ip] = pairing["failures"].get(ip, 0) + 1
+                pairing["guesses"] += 1
+                left = MAX_PAIRING_FAILURES - pairing["failures"][ip]
+                outcome = "cancel" if pairing["guesses"] >= MAX_PAIRING_GUESSES else "wrong"
         if outcome == "ok":
             if not self._end_pairing(pairing):  # another phone used it a moment ago
                 return None
@@ -403,11 +414,16 @@ class RemoteAccess:
                 self.bus.log("warning", f"Someone tried to pair a phone from {ip}, but no pairing code is active")
             return None
         if outcome == "cancel" and self._end_pairing(pairing):
-            self.bus.log("warning", f"Pairing cancelled after {MAX_PAIRING_FAILURES} wrong codes (the last from "
-                                    f"{ip}). Start again on the PC to pair a phone.")
+            self.bus.log("warning", f"Pairing cancelled after {MAX_PAIRING_GUESSES} wrong codes from "
+                                    f"{len(pairing['failures'])} addresses (the last from {ip}). "
+                                    "Start again on the PC to pair a phone.")
             self.publish()
-        elif outcome == "wrong":
+        elif outcome == "wrong" and left > 0:
             self.bus.log("warning", f"Wrong pairing code from {ip} ({left} {'try' if left == 1 else 'tries'} left)")
+        elif outcome == "wrong":
+            self.bus.log("warning", f"Wrong pairing code from {ip}: {MAX_PAIRING_FAILURES} wrong codes, so it can't "
+                                    "try again with this code. Other phones can still pair; for this one, "
+                                    "start again on the PC.")
         return None
 
     # -- devices --------------------------------------------------------------------------

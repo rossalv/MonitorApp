@@ -21,8 +21,8 @@ from monitorapp import remote as remote_mod
 from monitorapp.remote import COOKIE_MAX_AGE, PC_ONLY, Devices, local_addresses, normalize_code
 from monitorapp.server import App, make_server
 from monitorapp.storage import DEFAULT_SETTINGS, Storage
-from tests.test_core import (MUTATE, add, call, closed_port, data_dir, dummy, eng,  # noqa: F401 (fixtures)
-                             make_engine, task_logs, wait_for)
+from tests.test_core import (MUTATE, WINDOWS_PATH_TRICKS, add, assert_never_touched, call,  # noqa: F401
+                             closed_port, data_dir, dummy, eng, make_engine, task_logs, wait_for)
 
 NOT_PAIRED = {"error": "not_paired"}
 WRONG = {"error": "Wrong or expired code"}
@@ -230,6 +230,15 @@ def test_an_unpaired_phone_gets_the_ui_but_no_api_even_from_127_0_0_1(pc):
     assert status_line.startswith(b"HTTP/1.1 401")
 
 
+def test_the_phone_listener_never_builds_a_file_path_from_the_request(pc):
+    """Security review: the UI files are served to anyone on the network, and on Windows
+    WEB_DIR / "\\\\host\\share\\x" is a network share that resolve() would open."""
+    phone = Phone(pc.port)
+    for path in WINDOWS_PATH_TRICKS:
+        assert assert_never_touched(lambda: phone.call("GET", path)) == (404, b"Not found"), path
+    assert phone.call("GET", "/pair?code=ABCD2345")[0] == 200
+
+
 def test_the_phone_listener_does_not_check_the_host_but_the_dashboard_does(pc):
     phone = paired(pc)
     phone.host = f"my-pc.tail1234.ts.net:{pc.port}"  # Tailscale MagicDNS name
@@ -280,21 +289,61 @@ def test_pairing_a_phone(pc, data_dir):
     assert Phone(pc.port).pair(code)[0::2] == (403, WRONG)
 
 
-def test_five_wrong_codes_cancel_the_pairing(pc):
+def wrong_code(code: str) -> str:
+    return "".join("A" if c != "A" else "B" for c in code)
+
+
+def test_five_wrong_codes_from_one_address_block_that_address(pc):
     code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
     phone = Phone(pc.port)
-    wrong = "".join("A" if c != "A" else "B" for c in code)
     for _ in range(4):
-        assert phone.pair(wrong)[0::2] == (403, WRONG)
-    assert local_json(pc.local, "GET", "/api/remote")[1]["pairing"]["active"] is True
+        assert phone.pair(wrong_code(code))[0::2] == (403, WRONG)
     assert phone.pair("")[0::2] == (403, WRONG)  # the fifth
-    assert local_json(pc.local, "GET", "/api/remote")[1]["pairing"]["active"] is False
-    assert phone.pair(code)[0::2] == (403, WRONG)  # too late: it was cancelled
+    assert phone.pair(code)[0::2] == (403, WRONG)  # too late for this address, even with the right code
+    assert local_json(pc.local, "GET", "/api/remote")[1]["pairing"]["active"] is True  # but not cancelled
     logs = task_logs(pc.eng, level="warning")
     assert "Wrong pairing code from 127.0.0.1 (4 tries left)" in logs
     assert "Wrong pairing code from 127.0.0.1 (1 try left)" in logs
-    assert any(m.startswith("Pairing cancelled after 5 wrong codes") for m in logs)
+    assert sum(m.startswith("Wrong pairing code from 127.0.0.1") for m in logs) == 5  # not 6: blocked is quiet
+    assert any(m.startswith("Wrong pairing code from 127.0.0.1: 5 wrong codes, so it can't try again") for m in logs)
     assert local_json(pc.local, "GET", "/api/remote")[1]["devices"] == []
+    # A new code on the PC starts the count again.
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    assert phone.pair(code)[0] == 200
+
+
+def test_a_device_flooding_wrong_codes_cannot_stop_the_owner_from_pairing(pc):
+    """Security review: wrong codes used to be counted for everyone together, so any
+    device on the network could cancel each new code within a second by sending five
+    wrong ones, and no phone could ever pair. Now that only blocks the sender."""
+    remote = pc.app.remote
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    attacker = Phone(pc.port)  # over the wire, from 127.0.0.1
+    for _ in range(20):
+        assert attacker.pair(wrong_code(code))[0::2] == (403, WRONG)
+    assert attacker.pair(code)[0::2] == (403, WRONG)
+    # The owner's phone, at another address, pairs with the same code.
+    paired_now = remote.pair(code, "Owner phone", "192.168.1.30")
+    assert paired_now is not None
+    owner = Phone(pc.port)
+    owner.token = paired_now[1]
+    status, boot = owner.json("GET", "/api/bootstrap")
+    assert status == 200 and boot["client"]["device"]["name"] == "Owner phone"
+    logs = task_logs(pc.eng, level="warning")
+    assert sum("from 127.0.0.1" in m for m in logs) == 5 and not any("cancelled" in m for m in logs)
+
+
+def test_a_hundred_wrong_codes_in_all_cancel_the_pairing(pc):
+    remote = pc.app.remote
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    for i in range(remote_mod.MAX_PAIRING_GUESSES // remote_mod.MAX_PAIRING_FAILURES):
+        for _ in range(remote_mod.MAX_PAIRING_FAILURES):
+            assert remote.pair(wrong_code(code), "x", f"10.0.0.{i + 1}") is None
+    assert remote_mod.MAX_PAIRING_GUESSES == 100
+    assert local_json(pc.local, "GET", "/api/remote")[1]["pairing"]["active"] is False
+    assert Phone(pc.port).pair(code)[0::2] == (403, WRONG)  # it was cancelled
+    assert any(m.startswith("Pairing cancelled after 100 wrong codes from 20 addresses (the last from 10.0.0.20)")
+               for m in task_logs(pc.eng, level="warning"))
 
 
 def test_a_pairing_code_expires_after_ten_minutes(pc, monkeypatch):

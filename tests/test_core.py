@@ -7,6 +7,7 @@ import gzip
 import http.client
 import importlib
 import json
+import os
 import queue
 import socket
 import struct
@@ -1869,6 +1870,41 @@ def test_files_outside_the_web_folder_are_not_served(server, path):
         assert body.lstrip().lower().startswith(b"<!doctype html")
     else:
         assert status == 404
+
+
+WINDOWS_PATH_TRICKS = ["/\\\\evil-share\\s\\x.js", "/\\\\evil-share\\s\\x", "/\\\\?\\UNC\\evil-share\\s\\x.js",
+                       "//\\evil-share\\s\\x.js", "/C:/evil-share/x.js", "/C:\\evil-share\\x.js", "/evil-share:x.js",
+                       "/js/..\\..\\evil-share.py", "/js/evil-share.js::$DATA", "/.evil-share.js", "/js//evil-share.js"]
+
+
+def assert_never_touched(request) -> tuple[int, bytes]:
+    """Make ``request()`` while recording every file the process looks at: nothing named
+    after the request (a share, a drive, a stream) may be touched (security review: on
+    Windows, resolving WEB_DIR / "\\\\host\\share\\x" connects to that share)."""
+    touched: list[str] = []
+
+    def spy(fn):
+        def inner(path, *args, **kwargs):
+            touched.append(str(path))
+            return fn(path, *args, **kwargs)
+        return inner
+
+    with pytest.MonkeyPatch.context() as mp:
+        for name in ("stat", "lstat", "scandir", "open", "readlink"):
+            mp.setattr(os, name, spy(getattr(os, name)))
+        status, _, body = request()
+    assert not [p for p in touched if "evil-share" in p]
+    return status, body
+
+
+@pytest.mark.parametrize("path", WINDOWS_PATH_TRICKS)
+def test_ui_file_paths_are_looked_up_never_built_from_the_request(server, path):
+    _, port = server
+    status, body = assert_never_touched(lambda: call(port, "GET", path))
+    assert (status, body) == (404, b"Not found")
+    for ok in ("/", "/index.html", "/js/app.js", "/js/vendor/qrcodegen.js", "/icons/icon-192.png", "/manifest.json",
+               "/pair", "/tasks"):
+        assert call(port, "GET", ok)[0] == 200, ok
 
 
 def test_unknown_api_paths_and_wrong_methods(server):
