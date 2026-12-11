@@ -136,7 +136,7 @@ export function openTaskDrawer(taskId) {
       toggleBtn.replaceChildren(icon(running ? 'stop' : 'play', { size: 14 }), running ? 'Stop' : 'Start');
     }
     setStatusPill(pill, task.status);
-    setText(statusText, task.status_text || (task.status === 'idle' ? (task.started_at ? 'Stopped' : 'Not started yet') : ''));
+    setText(statusText, statusNote(task));
     setText(checksEl, fmtNumber(task.checks));
     setText(alertsEl, fmtNumber(task.alerts));
     setText(errorsEl, fmtNumber(task.errors));
@@ -180,6 +180,15 @@ export function openTaskDrawer(taskId) {
   ];
   drawer.onClose = () => unsubscribe.forEach((off) => off());
   return drawer;
+}
+
+/** The line next to the status pill. The error itself is in the "Last error" box below. */
+function statusNote(task) {
+  // status_text is from the last check that got somewhere (e.g. a first scan's progress):
+  // stale once checks keep failing.
+  if (task.status === 'error') return task.running ? 'Checks keep failing · still retrying' : 'Stopped by an error';
+  if (task.status === 'idle') return task.started_at ? 'Stopped' : 'Not started yet';
+  return task.status_text || '';
 }
 
 /** The task's settings as label/value rows, using the type's field labels. */

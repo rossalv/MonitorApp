@@ -347,6 +347,8 @@
   .pill-list { max-height: none; }
   .field-block { flex-direction: column; gap: 4px; }
   .link-chip { height: 32px; padding: 0 11px; }
+  /* Product / Cart / Checkout…: wrap instead of a row that scrolls sideways. */
+  .alert-links { flex-wrap: wrap; overflow-x: visible; }
 
   /* --- proxies --------------------------------------------------------------------------------------- */
   .proxy-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
