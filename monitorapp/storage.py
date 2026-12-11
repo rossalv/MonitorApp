@@ -27,6 +27,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "desktop_notifications": False,
     "remote_access": False,         # phone access: a second listener on the network for paired phones
     "remote_port": 8676,            # its port (1024-65535, not the dashboard's own port)
+    "update_check": True,           # look for a new MonitorApp release on GitHub at start and once a day
 }
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -67,6 +68,7 @@ class Storage:
         # Hand-edited values must not stop phone access from starting (or start it by accident).
         merged["remote_access"] = merged["remote_access"] is True
         merged["remote_port"] = valid_port(merged["remote_port"]) or DEFAULT_SETTINGS["remote_port"]
+        merged["update_check"] = merged["update_check"] is not False
         return merged
 
     # -- per-task monitor state --------------------------------------------------

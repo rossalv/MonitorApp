@@ -93,6 +93,30 @@
 .conn[data-state="reconnecting"] { color: var(--amber-text); }
 .version { color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 
+/* "Update available" (or "Updating… 45%"): calm, in the accent's softest tint. */
+.update-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px 0 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--accent-softer);
+  color: var(--accent-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  animation: rise-in .25s var(--ease);
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.update-chip:hover { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 38%, transparent); }
+.update-chip-icon { display: grid; place-items: center; flex: none; width: 16px; height: 16px; }
+.update-chip-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.update-chip-version { flex: none; color: var(--muted); font-size: 11.5px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.nav-dot-update { display: none; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
 /* --- main -------------------------------------------------------------------------- */
 
 .main {
@@ -146,4 +170,6 @@
   .sidebar-theme { flex-direction: column; width: auto; }
   .segmented-sm .segment { width: 30px; height: 28px; padding: 0; }
   .sidebar-meta { justify-content: center; padding: 4px 0 0; }
+  .update-chip { width: 44px; height: 36px; padding: 0; justify-content: center; }
+  .update-chip-label, .update-chip-version { display: none; }
 }

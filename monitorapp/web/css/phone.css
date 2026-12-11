@@ -103,6 +103,7 @@
     box-shadow: 0 0 0 2px var(--sidebar-bg);
   }
   .nav-dot { position: absolute; top: 8px; left: calc(50% + 8px); right: auto; box-shadow: 0 0 0 2px var(--sidebar-bg); }
+  .nav-dot-update { display: block; }
 
   /* --- pages --------------------------------------------------------------------------------- */
   .page {
@@ -320,6 +321,14 @@
   .tester-row .input { flex: none; }
   .tester-row .btn { width: 100%; }
 
+  /* Update dialog: Skip and Later side by side, "Update and restart" across the bottom. */
+  .update-dialog .modal-footer .update-install { flex-basis: 100%; }
+  .release-notes { max-height: none; overflow: visible; padding: 12px 14px 14px; }
+  .release-notes-text { font-size: 14.5px; }
+  .release-link { min-height: 32px; font-size: 13.5px; }
+  .update-keep, .update-progress-note { font-size: 13.5px; }
+  .update-step { font-size: 15px; }
+
   /* --- task details: a full-screen sheet ------------------------------------------------------------ */
   .drawer { width: 100vw; border-left: 0; }
   .drawer-header { padding: max(14px, env(safe-area-inset-top, 0px)) 8px 12px 16px; gap: 12px; }
@@ -388,6 +397,29 @@
   .addr-kind { min-width: 0; }
   .addr-url { flex-basis: 100%; order: 3; }
   .remote-address .btn { margin-left: auto; }
+  .update-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 50px;
+    padding: 10px 12px 10px 14px;
+    border-radius: var(--radius-lg);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+    background: var(--accent-softer);
+    color: var(--accent-text);
+    font-size: 14.5px;
+    font-weight: 600;
+    text-align: left;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .update-banner:active { background: var(--accent-soft); }
+  .update-banner-text { flex: 1; min-width: 0; color: var(--text); }
+  .update-banner .icon { flex: none; }
+  .update-banner-chevron { color: var(--muted); }
+  .update-status { gap: 12px; }
+  .update-status-text > .update-bar { max-width: none; }
+  .update-actions .btn { flex: 1 1 auto; }
   .device-row { flex-wrap: wrap; }
   .this-phone .btn { white-space: nowrap; }
 

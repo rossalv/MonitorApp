@@ -2,7 +2,10 @@
 setlocal
 cd /d "%~dp0"
 title MonitorApp
+rem Tells MonitorApp that this file starts it again when it exits with code 3 (after an update).
+set "MONITORAPP_LAUNCHER=1"
 
+:start
 rem Use the Python launcher if present, otherwise python on PATH.
 where py >nul 2>nul && (set "PY=py -3") || (set "PY=python")
 
@@ -53,9 +56,15 @@ if errorlevel 1 (
     )
 )
 
-".venv\Scripts\python.exe" main.py %*
-if errorlevel 1 pause
-goto :eof
+rem An in-app update can replace this file while it runs, and cmd.exe reads a .bat file
+rem one line at a time from a byte offset: after Python exits it would read the next line
+rem of the NEW file at the old offset, which can be the middle of a line. So everything
+rem that runs after Python is on the same line as Python (cmd reads the whole line before
+rem it runs any of it) and that line is only left with goto, which looks the label up
+rem again in the file as it is now. Exit code 3 = restart: back to the start label, which
+rem installs a changed requirements.txt first. Keep that line on one line, and keep the
+rem start label above in every version of this file.
+".venv\Scripts\python.exe" main.py %* & (if errorlevel 3 if not errorlevel 4 goto start) & (if errorlevel 1 pause) & goto :eof
 
 :nopython
 echo.

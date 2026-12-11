@@ -10,6 +10,7 @@ import { icon, logoMark } from '../icons.js';
 import { applyTheme, onThemeChange } from '../theme.js';
 import { notificationPermission, notificationsSupported, playChime, requestNotificationPermission } from '../notify.js';
 import { createPhoneAccessSection, createThisPhoneSection } from './phone-access.js';
+import { createUpdatesSection } from './updates-section.js';
 
 const HTTP_CLIENTS = [
   { value: 'auto', label: 'Automatic (recommended)' },
@@ -306,11 +307,14 @@ export function createSettingsView({ onQuit, onSignOut }) {
     ? createThisPhoneSection({ section, row, onSignOut })
     : createPhoneAccessSection({ section, row, boundSwitch, boundInput });
 
+  const updates = createUpdatesSection({ section, row, boundSwitch });
+
   const el = h('section', { class: 'page page-settings', 'aria-label': 'Settings' },
     h('header', { class: 'page-header' }, h('div', { class: 'page-heading' },
       h('h1', { class: 'page-title' }, 'Settings'),
       h('p', { class: 'page-subtitle' }, 'Changes save automatically.'))),
-    h('div', { class: 'settings-stack' }, remote ? phone.el : null, discord, monitoring, appearance, remote ? null : phone.el, about, danger));
+    h('div', { class: 'settings-stack' }, updates.banner, remote ? phone.el : null, discord, monitoring, appearance,
+      remote ? null : phone.el, updates.el, about, danger));
 
   store.on('settings', () => sync());
   store.on('reset', () => sync());

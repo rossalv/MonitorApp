@@ -1740,7 +1740,7 @@ def test_bootstrap(server):
     assert headers["cache-control"] == "no-store"
     data = json.loads(body)
     assert set(data) == {"app", "version", "meta", "settings", "discord_health", "tasks", "proxy_lists",
-                         "alerts", "logs", "remote", "client"}
+                         "alerts", "logs", "remote", "update", "client"}
     assert data["client"] == {"remote": False, "device": None}  # the PC's own dashboard
     assert data["remote"]["enabled"] is False and data["remote"]["listening"] is False
     assert (data["app"], data["version"]) == (APP_NAME, __version__)

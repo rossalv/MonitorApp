@@ -40,6 +40,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import APP_NAME, __version__
 from .engine import ApiError, Engine
 from .remote import CLEAR_COOKIE, PC_ONLY, WRONG_CODE, RemoteAccess, device_cookie, token_from_cookies
+from .updater import ON_PHONE, Updater
 from .util import scrub_surrogates, valid_port
 
 log = logging.getLogger("monitorapp.server")
@@ -116,22 +117,27 @@ class Route(NamedTuple):
     fn: Callable[..., Any]  # fn(query, body, client, **path_groups)
     local: bool  # the PC only: a phone gets 403
     note: str | Callable[[Any, Any], str]  # what a phone did, for the log ("stopped {}": {} = the task)
+    status: int = 200  # on success
 
 
 class App:
     """Routes -> engine calls. Kept separate from the handler for testability."""
 
-    def __init__(self, engine: Engine, on_shutdown: Callable[[], None] | None = None):
+    def __init__(self, engine: Engine, on_shutdown: Callable[[], None] | None = None,
+                 updater: Updater | None = None):
         self.engine = engine
         self.on_shutdown = on_shutdown
+        # In-app updates (app.py starts its checks and connects it to quitting/restarting).
+        self.updater = updater or Updater(engine.storage.dir, get_settings=engine.get_settings,
+                                          publish=engine.bus.publish, log_fn=engine.bus.log)
         # Phone access. Its listener starts only when remote.apply() finds it turned on.
         self.remote = RemoteAccess(engine, lambda port: make_server(self, "0.0.0.0", port, tries=1, remote=True))
         e = engine
         r: list[Route] = []
 
         def add(method: str, pattern: str, fn: Callable[..., Any], *, local: bool = False,
-                note: str | Callable[[Any, Any], str] = "") -> None:
-            r.append(Route(method, re.compile("^" + pattern + "$"), fn, local, note))
+                note: str | Callable[[Any, Any], str] = "", status: int = 200) -> None:
+            r.append(Route(method, re.compile("^" + pattern + "$"), fn, local, note, status))
 
         task = "/api/tasks/(?P<tid>[\\w-]+)"
         add("GET", "/api/ping", lambda q, b, c: {"app": APP_NAME, "version": __version__})
@@ -169,11 +175,27 @@ class App:
         add("DELETE", "/api/remote/pairing", lambda q, b, c: self._ok(self.remote.cancel_pairing()), local=True)
         add("DELETE", "/api/remote/devices/(?P<did>[\\w-]+)", lambda q, b, c, did: self._remove_device(c, did))
         add("POST", "/api/pair", lambda q, b, c: self._pair(b, c))
+        # Updates (installing is for the PC only)
+        u = self.updater
+        add("GET", "/api/update", lambda q, b, c: u.status(c.remote))
+        add("POST", "/api/update/check", lambda q, b, c: self._update_status(u.check(), c),
+            note="checked for updates")
+        add("POST", "/api/update/install", lambda q, b, c: u.install(_field(b, "version")), local=True, status=202)
+        add("POST", "/api/update/skip", lambda q, b, c: self._update_status(u.skip(_field(b, "version")), c),
+            note=lambda b, res: f"skipped version {res['skipped']}")
+        add("DELETE", "/api/update/skip", lambda q, b, c: self._update_status(u.unskip(), c),
+            note="stopped skipping a version")
+        add("POST", "/api/update/dismiss-result", lambda q, b, c: self._update_status(u.dismiss_result(), c))
         self.routes = r
 
     @staticmethod
     def _ok(_: Any = None) -> dict:
         return {"ok": True}
+
+    @staticmethod
+    def _update_status(status: dict, client: Client) -> dict:
+        """The update status as this client sees it: a phone can't install."""
+        return {**status, "can_install": False, "cannot_install_reason": ON_PHONE} if client.remote else status
 
     def _bulk(self, body: Any) -> dict:
         if not isinstance(body, dict):
@@ -209,6 +231,8 @@ class App:
         after = self.engine.update_settings(body)
         if changes:
             self.remote.apply()  # starts, stops or moves the phone listener right away
+        if "update_check" in body and after["update_check"] != before["update_check"]:
+            self.updater.settings_changed()
         return after
 
     def _pair(self, body: Any, client: Client) -> dict:
@@ -245,6 +269,7 @@ class App:
             "alerts": e.list_alerts(100),
             "logs": list(e.bus.logs)[-400:],
             "remote": self.remote.status(client.device_id),
+            "update": self.updater.status(client.remote),
             "client": {"remote": client.remote,
                        "device": {"id": client.device["id"], "name": client.device.get("name") or "Phone"}
                        if client.device else None},
@@ -276,7 +301,7 @@ class App:
                     note = route.note(body, result) if callable(route.note) else route.note.format(subject)
                     name = client.device.get("name") if client.device else ""
                     self.engine.bus.log("info", f"Phone '{name or 'Phone'}': {note}")
-                return 200, result
+                return route.status, result
             except ApiError as exc:
                 return exc.status, {"error": str(exc)}
             except Exception as exc:
@@ -306,6 +331,12 @@ def _added_tasks(body: Any, views: list[dict]) -> str:
 def _bulk_done(body: Any, result: dict) -> str:
     n = result["count"]
     return f"{BULK_DONE.get(body.get('action'), 'changed')} {n} task{'' if n == 1 else 's'}"
+
+
+def _field(body: Any, key: str) -> Any:
+    if not isinstance(body, dict):
+        raise ApiError("Expected a JSON object")
+    return body.get(key)
 
 
 def _int(q: dict, key: str, default: int) -> int:
@@ -524,6 +555,8 @@ class Handler(BaseHTTPRequestHandler):
                     break  # fell behind, or the device was removed / phone access turned off
                 if event == "remote" and device_id:
                     data = {**data, "devices": [{**d, "current": d["id"] == device_id} for d in data["devices"]]}
+                elif event == "update" and client.remote:
+                    data = App._update_status(data, client)
                 payload = json.dumps(data, separators=(",", ":"))  # ASCII: see _json
                 self.wfile.write(f"event: {event}\ndata: {payload}\n\n".encode("ascii"))
                 self.wfile.flush()
