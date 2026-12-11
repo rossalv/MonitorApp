@@ -258,6 +258,24 @@ def test_a_locked_store_keeps_its_task_running_without_errors(tmp_path):
     assert view["status"] == "running" and "password page up" in view["status_text"]
 
 
+def test_first_scan_shows_progress_instead_of_connecting():
+    # A big store's first scan takes minutes; the task row must show it is working.
+    store = FakeShopify([make_product(i) for i in range(1, 601)])  # 3 pages
+    with serve(store.handle) as base:
+        monitor, cap = start(base)
+        seen = []
+        monitor.ctx._set_status = seen.append
+        monitor.check()
+        progress = [s for s in seen if s.startswith("First scan")]
+        assert progress == ["First scan: reading Mock & Co's products · page 1",
+                            "First scan: reading Mock & Co's products · page 2 · 250 so far",
+                            "First scan: reading Mock & Co's products · page 3 · 500 so far"]
+        assert seen[-1].startswith("Watching 600 products")
+        seen.clear()
+        monitor.check()  # later scans keep the normal status
+        assert not any(s.startswith("First scan") for s in seen)
+
+
 def test_parked_domain_is_reported_as_a_wrong_address():
     # A typo'd domain (e.g. afewstore.com for afew-store.com) is often parked: it answers
     # with an odd status and no Shopify headers.

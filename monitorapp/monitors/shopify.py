@@ -177,6 +177,8 @@ class ShopifyMonitor(BaseMonitor):
         self._quick_checks_left = 0   # page-1-only checks before the next full scan
         self._empty_feed_warned = False
         self._page_cap_warned = False
+        self._scan_page, self._scan_count = 1, 0  # first-scan progress shown in the status
+        self._first_scan_logged = False
         self._locked_logged = False
 
     @property
@@ -263,9 +265,17 @@ class ShopifyMonitor(BaseMonitor):
         whether the whole catalogue was read (the last page loaded was not full)."""
         products: dict[str, dict] = {}
         last_page = MAX_PAGES if full_scan else 1
+        first_scan = not self.state.get("seeded")
         for page in range(1, last_page + 1):
             if page > 1:
                 self.ctx.sleep(self.opts["page_delay_ms"] / 1000)
+            if first_scan:  # big stores take minutes: show that it is working, not stuck
+                if page == 1 and not self._first_scan_logged:
+                    self._first_scan_logged = True
+                    self.log("First scan: recording every product, so later checks only alert on changes. "
+                             "Big stores take a few minutes.")
+                self._scan_page, self._scan_count = page, len(products)
+                self.ctx.set_status(self._first_scan_status())
             try:
                 batch = self._fetch_page(page) if page == 1 else self._fetch_later_page(page)
             except (HttpError, NetworkError, MonitorError) as exc:
@@ -283,6 +293,10 @@ class ShopifyMonitor(BaseMonitor):
                      "collection (e.g. /collections/sneakers/products.json), or raise \"Full scan every N "
                      "checks\" so most checks only read the newest page.", "warning")
         return products, False
+
+    def _first_scan_status(self) -> str:
+        text = f"First scan: reading {self.store_name}'s products · page {self._scan_page}"
+        return text + (f" · {self._scan_count:,} so far" if self._scan_count else "")
 
     def _fetch_later_page(self, page: int) -> list:
         """A page after the first. One that is throttled or fails on the way is tried again
@@ -303,6 +317,8 @@ class ShopifyMonitor(BaseMonitor):
                     wait = min(60.0, max(asked + 0.5 if asked else 0, 2 * self.opts["page_delay_ms"] / 1000,
                                          PAGE_RETRY_MIN_WAIT_S))
                 self.log(f"Page {page} of {self.store_name}: {exc}. Trying that page again in {wait:.0f}s")
+                self.ctx.set_status(f"{self.store_name} is slowing down requests · retrying page {page} "
+                                    f"in {wait:.0f}s")
                 self.ctx.sleep(wait)
 
     def _fetch_page(self, page: int) -> list:
