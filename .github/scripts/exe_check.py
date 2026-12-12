@@ -18,6 +18,7 @@ the release workflow before the .exe is attached to a release.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -61,11 +62,14 @@ def exe_processes(folder: Path) -> list[dict]:
     return found if isinstance(found, list) else [found]
 
 
-def start(exe: Path, *args: str) -> subprocess.Popen:
-    """Double-click: no console of ours is passed on (the .exe is a windowed program)."""
-    return subprocess.Popen([str(exe), *args], cwd=exe.parent, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+def start(exe: Path, *args: str) -> None:
+    """Like a double-click (Start-Process opens it the way Explorer does): the .exe gets
+    no console and no output handles of ours, so its sys.stdout is None as on a PC."""
+    env = {**os.environ, "EXE_PATH": str(exe), "EXE_ARGS": subprocess.list2cmdline(args), "EXE_DIR": str(exe.parent)}
+    command = "Start-Process -FilePath $env:EXE_PATH -WorkingDirectory $env:EXE_DIR"
+    if args:
+        command += " -ArgumentList $env:EXE_ARGS"
+    subprocess.run(["powershell", "-NoProfile", "-Command", command], env=env, check=True)
 
 
 def main() -> int:

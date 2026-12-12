@@ -3,7 +3,9 @@
 # Push a commit to main that sets monitorapp/__init__.py's __version__ to a version
 # with no release yet, together with its notes in docs/releases/<version>.md. This
 # workflow then runs the tests, checks the release zip the way the in-app updater
-# will, and publishes release v<version> ("MonitorApp <version>") on that commit.
+# will, builds MonitorApp.exe on a Windows runner and checks it (.github/scripts/
+# exe_check.py), and publishes release v<version> ("MonitorApp <version>") on that
+# commit with MonitorApp.exe attached (the .exe updates itself from that file).
 # Every user's Update button installs the newest release, so nothing is published
 # when a check fails. A version that already has a release is skipped.
 
@@ -16,6 +18,7 @@ on:
       - monitorapp/__init__.py
       - docs/releases/**
       - .github/workflows/release.yml
+      - packaging/**
   workflow_dispatch:
 
 permissions:
@@ -26,10 +29,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  check:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
 
@@ -80,9 +86,49 @@ jobs:
             b = updater.check_zip(Path(sys.argv[1]), sys.argv[2]); print(f'OK: {b.version}, {len(b.files)} files')" \
             "$RUNNER_TEMP/release.zip" "$version"
 
-      - name: Publish the release
-        if: steps.version.outputs.publish == 'true'
+  exe:
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build MonitorApp.exe
         run: |
-          version="${{ steps.version.outputs.version }}"
-          gh release create "v$version" --target "$GITHUB_SHA" --title "MonitorApp $version" \
+          python -m pip install --disable-pip-version-check -q -r requirements.txt -r packaging/requirements.txt
+          python packaging/build_exe.py
+
+      - name: Start it and check it
+        run: python .github/scripts/exe_check.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MonitorApp-exe
+          path: dist/MonitorApp.exe
+          retention-days: 7
+
+  publish:
+    needs: [check, exe]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: MonitorApp-exe
+          path: dist
+
+      # With a file to attach, gh creates the release as a draft, uploads the file, then
+      # publishes it: the updater never sees a release without its .exe.
+      - name: Publish the release
+        run: |
+          version="${{ needs.check.outputs.version }}"
+          gh release create "v$version" dist/MonitorApp.exe --target "$GITHUB_SHA" --title "MonitorApp $version" \
             --notes-file "docs/releases/$version.md"

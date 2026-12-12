@@ -254,7 +254,7 @@ plus certifi's), `User-Agent: MonitorApp/<version>`.
   run) equal to the tag; every `.py` outside `tests/` compiles on this Python
   (`compile()` only: a `main.py` with a syntax error would take the crash guard down with
   it). Entries under `data/`, `.venv/`, `venv/` and `.git/` are ignored.
-* **Install**: refused in a git clone ("Run git pull") and in a frozen .exe. App folder =
+* **Install**: refused in a git clone ("Run git pull"); the .exe updates differently (below). App folder =
   the parent of the `monitorapp` package; the data folder, `.venv`, `venv` and `.git` are
   never touched. Identical files are skipped (run.bat may be running). A file renamed
   only in case gets the release's name. Every file that will be overwritten or deleted
@@ -301,6 +301,48 @@ plus certifi's), `User-Agent: MonitorApp/<version>`.
   `restoring` at start (power cut mid-install, or a file held open by antivirus during
   the restore) is undone before anything is imported, at every start until it is
   complete; `after_start()` never marks it `done`.
+
+### MonitorApp.exe
+
+`packaging/build_exe.py` builds a one-file, windowed `MonitorApp.exe` with PyInstaller
+(pinned in `packaging/requirements.txt`): Python, every `monitorapp` module (the store
+plugins are found with `pkgutil`, so `--collect-submodules`), `monitorapp/web/` and
+curl_cffi with its libcurl. No UPX, and a version resource, both because antivirus
+flags packed or anonymous executables more often. At start the bootloader unpacks it to
+a temporary `_MEI…` folder, so `__file__` paths point there; the app's own folder is
+the one with the .exe (`sys.frozen`): `data/` is next to it (`main.APP_DIR`,
+`app.default_data_dir`) and a restart runs `sys.executable` itself. There is no console:
+`sys.stdout` is None, which `main.py` already handles for pythonw.exe (console.log and a
+message box).
+
+`.github/workflows/exe.yml` builds it on a Windows runner on every push that could
+change it, scans it with Defender, runs `.github/scripts/exe_check.py` (no console, data
+folder, every store type, curl_cffi, the UI, `--version-check`, the update swap while it
+runs, going back, quit) and keeps it as a run artifact for 7 days. The release workflow
+does the same before it publishes, and attaches it to the release as `MonitorApp.exe`
+(`gh release create` uploads to a draft, then publishes, so no release is ever seen
+without it).
+
+**Updates of the .exe** (`Updater.exe()` is set): the check also keeps the release's
+`MonitorApp.exe` asset (`{id, size, sha256}` from GitHub's `digest`). Install
+downloads `GET /repos/…/releases/assets/<id>` with `Accept: application/octet-stream`
+(a redirect to `release-assets.githubusercontent.com`, also on `ALLOWED_HOSTS`), at most
+200 MB, to `data/updates/MonitorApp-<version>.exe`; it must be exactly the listed size
+and SHA-256 and start with `MZ`. Then it is run with `--version-check FILE` (main.py:
+import the whole app, write `__version__`, quit; 120 s), which must give the release's
+version; if antivirus blocks it, this is where the update stops, before anything
+changed. It is copied next to the running .exe (`.MonitorApp.exe.new`, same drive), the
+monitors stop, `pending.json` becomes `{kind: "exe", from, to, exe, old, state:
+"installing"}`, the running .exe is renamed `MonitorApp.old.exe` (Windows allows
+renaming a running program, not overwriting it), the new one is renamed into its place,
+`pending.json` becomes `installed`, and the app restarts into the new file. If the
+second rename fails the first is undone. `after_start()` of the new version marks it
+`done` and deletes `MonitorApp.old.exe` (retrying for 30 s while the old process exits).
+If the new .exe fails before its server is up, `main._undo_failed_exe_update` renames it
+`MonitorApp.failed.exe`, renames `MonitorApp.old.exe` back, marks `rolled_back` and
+starts it; that version's `after_start()` deletes the failed one. `installing` found at
+start by the new .exe itself (cut off between the rename and the note) counts as
+installed.
 
 ### Data files
 

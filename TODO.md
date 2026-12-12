@@ -26,12 +26,13 @@ Notes for when we build it:
   `/start`, `/stop`). This works anywhere with no network setup, since alerts already
   go to Discord, but it needs a Discord bot token.
 
-### [ ] One-click Windows `.exe`
+### [x] One-click Windows `.exe`
 
 Download one `MonitorApp.exe` and double-click it: no Python install, no `run.bat`.
-Settings and tasks stay in a `data` folder next to the `.exe` (the app already does
-this when it is built as an exe). Needs a build script (e.g. PyInstaller) that bundles
-the UI files and every monitor plugin, and a test on a clean Windows PC.
+Settings and tasks stay in a `data` folder next to the `.exe`. Built with PyInstaller by
+`packaging/build_exe.py`, checked on a Windows runner, attached to every release, and it
+updates itself (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#monitorappexe)).
+Still open: it isn't code-signed, so Windows SmartScreen warns the first time it runs.
 
 ### [ ] "Send test alert" per task
 
@@ -56,9 +57,8 @@ How it ended up (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#updates)
   it replaces, and puts everything back if anything fails or the new version doesn't
   start. `run.bat` / `run.sh` restart it and install a changed `requirements.txt`.
 - A `git clone` is told to use `git pull`.
-- Still to do: with the `.exe` (above), Windows won't let a running exe replace itself,
-  so it needs a small helper that swaps the file after the app quits. Until then the
-  .exe says "Updates for the .exe come later."
+- The `.exe` updates too: it renames itself `MonitorApp.old.exe` and the new one takes
+  its place.
 
 ### [ ] Run in the background, no console window
 

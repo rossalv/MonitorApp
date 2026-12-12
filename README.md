@@ -33,6 +33,19 @@ More store types can be added as a single Python file: see [Adding a store type]
 
 ## Getting started (Windows)
 
+**The easy way:** download **`MonitorApp.exe`** from the
+[latest release](https://github.com/rossalv/MonitorApp/releases/latest), put it in a folder
+of its own (for example `Documents\MonitorApp`) and double-click it. Nothing to install:
+Python and everything else are inside it. Your settings and tasks go in a `data` folder
+next to it, and **Update and restart** replaces the .exe for you. Then follow steps 4 and 5
+below. The first time, Windows may say *Windows protected your PC* because the .exe isn't
+signed: click **More info**, then **Run anyway**.
+
+Already using `run.bat`? Put `MonitorApp.exe` in your MonitorApp folder (next to `data`)
+and start that instead, after quitting the old one: it uses the same `data` folder.
+
+**Or run it with Python:**
+
 1. Install **Python 3.10+** from [python.org](https://www.python.org/downloads/) and tick
    *Add python.exe to PATH*.
 2. Download the latest release from the [Releases page](https://github.com/rossalv/MonitorApp/releases/latest)
@@ -138,7 +151,7 @@ goes back to the old one by itself.
 
 ## Your data
 
-Everything lives in the `data/` folder next to `main.py`: `settings.json` (includes your
+Everything lives in the `data/` folder next to `main.py` (or `MonitorApp.exe`): `settings.json` (includes your
 webhook), `tasks.json`, `proxies.json`, `alerts.json`, `state/` (what each task has
 seen), `devices.json` (paired phones; it never holds anything a phone could sign in with),
 `logs/monitorapp.log`, `logs/console.log` (Windows: what the console would show) and `updates/` (the files the last update replaced). To make a task
