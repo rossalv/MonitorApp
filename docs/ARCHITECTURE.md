@@ -134,8 +134,20 @@ On quit, queued alerts get up to 5 s to go out; what is left is written to
 ### Quitting and the single instance
 
 Quit = Settings → Quit (`POST /api/shutdown`), Ctrl+C / Ctrl+Break, SIGTERM, or (on
-Windows) closing the console window, logging off or shutting down: a console handler
-runs the same clean shutdown within Windows' ~5 s limit.
+Windows, with a console) closing the console window, logging off or shutting down: a
+console handler runs the same clean shutdown within Windows' ~5 s limit.
+
+### No console window (Windows)
+
+run.bat does the setup in its console, then starts `pythonw.exe main.py` with `start`
+and ends, so the console closes and MonitorApp has none. Under pythonw.exe `sys.stdout`
+and `sys.stderr` are None: main.py points both at `data/logs/console.log` (appended to,
+started over above 1 MB) and shows a message box when the app ends with an error, since
+nobody would see the traceback. Without a console Windows doesn't call the console
+handler, so logging off or shutting down ends the app like a crash: monitor state is as
+of its last save (at most `STATE_SAVE_EVERY_S` old, and always saved after an alert).
+`MONITORAPP_CONSOLE=1`, or a venv without pythonw.exe, makes run.bat keep its console
+and run `python.exe` as before.
 
 Quitting also stops phone access first (see below), so a phone can't change anything
 while the app saves and exits.
@@ -257,9 +269,14 @@ plus certifi's), `User-Agent: MonitorApp/<version>`.
   folders ("Update failed: <reason>. Nothing was changed."); the app then restarts on the
   old version. Quitting during the download cancels the update.
 * **Restart**: `pending.json` becomes `installed` and the app exits with code 75
-  (`RESTART_EXIT_CODE`; not 3, which is what `abort()` returns on Windows). run.bat /
-  run.sh set `MONITORAPP_LAUNCHER=1` and start it again on 75 (after installing a changed
-  requirements.txt). Both can be replaced while they run, so: run.bat keeps everything
+  (`RESTART_EXIT_CODE`; not 3, which is what `abort()` returns on Windows). run.sh, and
+  run.bat when it keeps its console, set `MONITORAPP_LAUNCHER=1` and start it again on 75
+  (after installing a changed requirements.txt). Without a console run.bat has ended, so
+  the app runs `cmd /c run.bat <same args> --after-update` itself, in a minimised
+  window that closes unless run.bat has a problem to show. The run.bat of 1.2.0 and
+  older, still running during the update that brings this one, comes in through the
+  `start` label with the variable set, which is why the new one clears it before
+  pythonw.exe. Both launchers can be replaced while they run, so: run.bat keeps everything
   after Python on one line and leaves it with `goto start` (cmd.exe reads a .bat by byte
   offset but looks labels up again); run.sh is all functions, called on its last line
   with `exit`. Started any other way, the app starts `python main.py <same args>

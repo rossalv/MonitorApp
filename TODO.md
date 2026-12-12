@@ -62,16 +62,16 @@ How it ended up (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#updates)
 
 ### [ ] Run in the background, no console window
 
-Today `run.bat` starts `python.exe`, which needs a console window, and closing that
-window quits MonitorApp. This isn't a Python limitation: `pythonw.exe`, or an `.exe`
-built as a windowed app, runs without any console.
+Done so far: `run.bat` starts MonitorApp with `pythonw.exe`, so there is no console window
+once it runs (the console still shows for a moment while `run.bat` checks the setup), and
+what the console showed goes to `data/logs/console.log`. Still to do:
 
 - A tray icon next to the clock (like Discord) with Open dashboard, Start all / Stop all
   and Quit. Closing the dashboard window leaves the monitors running.
 - Optional "Start with Windows" switch in Settings.
-- `run.bat` shows its console only for first-time setup or an error, then starts the app
-  in the background and closes itself.
-- Logs already go to `data/logs/monitorapp.log`, and Settings already has Quit.
+- Save and quit cleanly when Windows logs off or shuts down (without a console the app
+  isn't told; it needs a hidden window for that).
+- No console at all, not even for a moment: a shortcut or the `.exe`.
 - Goes together with the one-click `.exe` (built as a windowed app). Tray icon library:
   `pystray` (small, pure Python).
 

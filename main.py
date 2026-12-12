@@ -1,5 +1,9 @@
 """Run MonitorApp:  py main.py   (or double-click run.bat on Windows).
 
+run.bat starts this file with pythonw.exe, which has no console window: what would be
+printed goes to data/logs/console.log instead, and a start that fails shows a message box
+(see _main_without_console).
+
 This file is also the safety net for in-app updates (monitorapp/updater.py). The
 updater copies every file it replaces to data/updates/backup-<old version>/ and notes
 the update in data/updates/pending.json. If the new version then fails before its
@@ -294,18 +298,49 @@ def restart_args(argv: list[str], data_dir: Path) -> list[str]:
     return [*out, "--data-dir", str(data_dir), "--after-update"]
 
 
-def _start_again(argv: list[str], data_dir: Path) -> int:
-    """Start the version that was put back: run.bat / run.sh do it on RESTART_EXIT_CODE;
-    otherwise start it from here, once (it won't roll back again)."""
-    if os.environ.get("MONITORAPP_LAUNCHER") == "1":
-        return RESTART_EXIT_CODE
-    cmd = [sys.executable, str(ROOT / "main.py"), *restart_args(argv, data_dir)]
-    kwargs: dict = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL}
+def no_console() -> bool:
+    """Started by run.bat with pythonw.exe: Python without a console window."""
+    return sys.platform == "win32" and Path(sys.executable).name.lower() == "pythonw.exe"
+
+
+def _cmd_quote(arg: str) -> str:
+    """One argument for a cmd.exe command line: quoted as Python reads it back, and also
+    when it holds a character that means something to cmd.exe outside quotes."""
+    quoted = subprocess.list2cmdline([arg])
+    if quoted == arg and any(c in arg for c in "&|<>^()"):
+        quoted = '"' + arg + "\\" * (len(arg) - len(arg.rstrip("\\"))) + '"'
+    return quoted
+
+
+def next_copy(args: list[str], root: Path = ROOT) -> tuple[list[str] | str, dict]:
+    """The command that starts the next copy, and what Popen needs for it besides.
+    Without a console (run.bat has ended) it is run.bat again, which first installs a
+    changed requirements.txt: by its name alone, from the app folder (cmd.exe drops the
+    quotes around a path that starts its command), in a minimised window, which closes
+    by itself unless run.bat has a problem to show. app.py has the same."""
+    kwargs: dict = {"cwd": str(root), "stdin": subprocess.DEVNULL}
+    if no_console() and (root / "run.bat").is_file():
+        show = subprocess.STARTUPINFO()
+        show.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        show.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+        kwargs["startupinfo"] = show
+        cmd = " ".join(map(_cmd_quote, [os.environ.get("COMSPEC") or "cmd.exe", "/c", "run.bat", *args]))
+    else:
+        cmd = [sys.executable, str(root / "main.py"), *args]
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | \
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         kwargs["start_new_session"] = True
+    return cmd, kwargs
+
+
+def _start_again(argv: list[str], data_dir: Path) -> int:
+    """Start the version that was put back: run.bat / run.sh do it on RESTART_EXIT_CODE;
+    otherwise start it from here, once (it won't roll back again)."""
+    if os.environ.get("MONITORAPP_LAUNCHER") == "1":
+        return RESTART_EXIT_CODE
+    cmd, kwargs = next_copy(restart_args(argv, data_dir))
     try:
         subprocess.Popen(cmd, **kwargs)
     except OSError as exc:
@@ -321,5 +356,62 @@ def _console(msg: str) -> None:
         pass
 
 
+# ------------------------------------------------------------- without a console window
+CONSOLE_LOG_MAX_BYTES = 1_000_000
+
+
+def console_log(data_dir: Path):
+    """pythonw.exe has no console, so sys.stdout and sys.stderr are None: print() does
+    nothing and the traceback of a crash is lost. Send both to data/logs/console.log
+    (started over once it is big). Returns the file's path, or None if there is a
+    console or the file can't be written."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return None
+    path = data_dir / "logs" / "console.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        big = path.is_file() and path.stat().st_size > CONSOLE_LOG_MAX_BYTES
+        out = open(path, "w" if big else "a", buffering=1, encoding="utf-8", errors="backslashreplace")
+        out.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} MonitorApp started\n")
+    except OSError:
+        return None
+    if sys.stdout is None:
+        sys.stdout = out
+    if sys.stderr is None:
+        sys.stderr = out
+    return path
+
+
+def _main_without_console() -> int:
+    """main() for pythonw.exe: nobody sees a traceback or an exit code, so a start (or
+    a run) that fails says so in a message box that names console.log."""
+    path = console_log(_data_dir(sys.argv[1:]))
+    try:
+        code = main()
+    except SystemExit as exc:
+        code = exc.code
+        if isinstance(code, str):  # sys.exit("message")
+            _console(code)
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    if code is None:
+        code = 0
+    if not isinstance(code, int):
+        code = 1
+    if code not in (0, RESTART_EXIT_CODE):
+        _error_box("MonitorApp stopped because of a problem."
+                   + (f"\n\nThe details are at the end of this file:\n{path}" if path else ""))
+    return code
+
+
+def _error_box(text: str) -> None:
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text, "MonitorApp", 0x10)  # MB_ICONERROR
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_main_without_console() if sys.stdout is None or sys.stderr is None else main())

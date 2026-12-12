@@ -10,9 +10,14 @@ One copy runs per data folder: a second launch finds the running one (its port i
 ``data/instance.json``) and just opens its window.
 
 After an in-app update (updater.py) the app restarts itself: it exits with
-RESTART_EXIT_CODE, which run.bat / run.sh (MONITORAPP_LAUNCHER=1) answer by starting it
-again; started any other way it starts the new copy itself, with --after-update so that
-copy waits for this one to let go of the data folder.
+RESTART_EXIT_CODE, which run.sh, and run.bat when it keeps its console
+(MONITORAPP_LAUNCHER=1), answer by starting it again; started any other way it starts the
+new copy itself, with --after-update so that copy waits for this one to let go of the
+data folder.
+
+On Windows run.bat starts the app with pythonw.exe, so there is no console window:
+main.py sends what _console() prints to data/logs/console.log, and the app is quit from
+Settings.
 """
 
 from __future__ import annotations
@@ -136,7 +141,8 @@ def _open_running_copy(data_dir: Path, args: argparse.Namespace) -> int:
             return 0
         if time.monotonic() > deadline:
             _console(f"{APP_NAME} is already running with this data folder ({data_dir}), but it doesn't answer.\n"
-                     "Close the other MonitorApp window or console, then start it again.")
+                     "Close the other MonitorApp window or console (or end its pythonw.exe in Task Manager),\n"
+                     "then start it again.")
             return 1
         time.sleep(0.5)
 
@@ -169,16 +175,48 @@ def _restart_args(argv: list[str], data_dir: Path) -> list[str]:
     return [*out, "--data-dir", str(data_dir), "--after-update"]
 
 
-def _start_again(argv: list[str], data_dir: Path) -> int:
-    """Restart without a launcher (py main.py): start a new copy, detached from this
-    one, which waits for this one to quit."""
-    cmd = [sys.executable, str(APP_ROOT / "main.py"), *_restart_args(argv, data_dir)]
+def _no_console() -> bool:
+    """Started by run.bat with pythonw.exe: Python without a console window."""
+    return sys.platform == "win32" and Path(sys.executable).name.lower() == "pythonw.exe"
+
+
+def _cmd_quote(arg: str) -> str:
+    """One argument for a cmd.exe command line: quoted as Python reads it back, and also
+    when it holds a character that means something to cmd.exe outside quotes."""
+    quoted = subprocess.list2cmdline([arg])
+    if quoted == arg and any(c in arg for c in "&|<>^()"):
+        quoted = '"' + arg + "\\" * (len(arg) - len(arg.rstrip("\\"))) + '"'
+    return quoted
+
+
+def _next_copy(args: list[str]) -> tuple[list[str] | str, dict]:
+    """The command that starts the next copy, and what Popen needs for it besides.
+    Without a console (run.bat has ended) it is run.bat again, which first installs a
+    changed requirements.txt: by its name alone, from the app folder (cmd.exe drops the
+    quotes around a path that starts its command), in a minimised window, which closes
+    by itself unless run.bat has a problem to show. main.py has the same for its crash
+    guard."""
     kwargs: dict = {"cwd": str(APP_ROOT), "stdin": subprocess.DEVNULL}
-    if sys.platform == "win32":  # its own console window, like the one it replaces
+    if _no_console() and (APP_ROOT / "run.bat").is_file():
+        show = subprocess.STARTUPINFO()
+        show.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        show.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+        kwargs["startupinfo"] = show
+        cmd = " ".join(map(_cmd_quote, [os.environ.get("COMSPEC") or "cmd.exe", "/c", "run.bat", *args]))
+    else:
+        cmd = [sys.executable, str(APP_ROOT / "main.py"), *args]
+    if sys.platform == "win32":  # python.exe: its own console window, like the one it replaces
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | \
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         kwargs["start_new_session"] = True
+    return cmd, kwargs
+
+
+def _start_again(argv: list[str], data_dir: Path) -> int:
+    """Restart without a launcher (py main.py, or run.bat without its console): start a
+    new copy, detached from this one, which waits for this one to quit."""
+    cmd, kwargs = _next_copy(_restart_args(argv, data_dir))
     try:
         subprocess.Popen(cmd, **kwargs)
     except OSError as exc:
@@ -323,7 +361,10 @@ def _run(args: argparse.Namespace, data_dir: Path) -> int:
     elif remote["error"]:
         _console(f"  Phone access could not start: {remote['error']}")
     _console(f"  Data folder: {data_dir}")
-    _console("  Keep this window open while monitoring. Press Ctrl+C to quit.\n")
+    if _no_console():
+        _console("  Running without a console window. To quit: Settings, then Quit MonitorApp.\n")
+    else:
+        _console("  Keep this window open while monitoring. Press Ctrl+C to quit.\n")
 
     def _graceful(*_: object) -> None:
         stop_event.set()

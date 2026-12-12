@@ -1443,14 +1443,24 @@ def test_the_restart_code_is_the_same_everywhere_and_not_abort():
     assert '[ "$code" -eq 75 ]' in (REPO_ROOT / "run.sh").read_text()
 
 
-def test_run_bat_restarts_on_its_code_on_one_line():
+def test_run_bat_starts_without_a_console_and_keeps_the_restart_line_for_the_console():
     raw = (REPO_ROOT / "run.bat").read_bytes()
     assert raw.count(b"\r\n") == raw.count(b"\n") and raw.endswith(b"\r\n")  # CRLF everywhere
     lines = raw.decode("ascii").split("\r\n")
-    start = lines.index(":start")
-    assert 'set "MONITORAPP_LAUNCHER=1"' in lines[:start]
+    start = lines.index(":start")  # 1.2.0's run.bat comes back in here after the update
+    # Without a console: pythonw.exe, started and left alone, and told that nobody restarts it
+    # (1.2.0's run.bat set the variable before it came in through the start label).
+    windowless = lines.index('start "" ".venv\\Scripts\\pythonw.exe" main.py %*')
+    assert windowless > start and lines[windowless - 1] == 'set "MONITORAPP_LAUNCHER="'
+    assert lines[windowless + 1] == "goto :eof"
+    assert 'set "MONITORAPP_LAUNCHER=1"' not in lines[:windowless]
+    # With a console (no pythonw.exe, or MONITORAPP_CONSOLE): as before.
+    console = lines.index(":console")
+    assert console > windowless and 'set "MONITORAPP_LAUNCHER=1"' in lines[console:]
+    assert {"if defined MONITORAPP_CONSOLE goto console",
+            'if not exist ".venv\\Scripts\\pythonw.exe" goto console'} <= set(lines[start:windowless])
     run = [i for i, line in enumerate(lines) if line.startswith('".venv\\Scripts\\python.exe" main.py %*')]
-    assert len(run) == 1 and run[0] > start
+    assert len(run) == 1 and run[0] > console
     line = lines[run[0]]
     # Everything after Python is on its line, and it is only left by goto.
     assert "(if errorlevel 75 if not errorlevel 76 goto start)" in line and "pause" in line
@@ -1458,3 +1468,85 @@ def test_run_bat_restarts_on_its_code_on_one_line():
     rest = [x for x in lines[run[0] + 1:] if x.strip()]
     assert rest[0] == ":nopython"  # reached only by goto
     assert any(x.startswith("rem ") and "byte offset" in x for x in lines[:run[0]])
+
+
+# =====================================================================================
+# without a console window (run.bat starts pythonw.exe)
+# =====================================================================================
+def _as_pythonw(monkeypatch, exe="/MonitorApp/.venv/Scripts/PythonW.exe"):
+    class StartupInfo:
+        dwFlags = 0
+        wShowWindow = 1
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "executable", exe)
+    monkeypatch.setattr(subprocess, "STARTUPINFO", StartupInfo, raising=False)
+    monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NEW_CONSOLE", 0x10, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    monkeypatch.setenv("COMSPEC", r"C:\WINDOWS\system32\cmd.exe")
+
+
+def test_without_a_console_the_next_copy_is_started_by_run_bat(app_dir, monkeypatch):
+    main_mod = load_main_py()
+    monkeypatch.setattr(upd, "APP_ROOT", app_dir)
+    monkeypatch.setattr(app_mod, "APP_ROOT", app_dir)
+    args = ["--port", "9", "--data-dir", "C:\\My Apps\\R&D\\data", "--data-dir", "C:\\R&D\\", "--after-update"]
+    # With a console (py main.py): the same Python starts main.py, as before.
+    for cmd, kw in (app_mod._next_copy(args), main_mod.next_copy(args, app_dir)):
+        assert cmd[0] == sys.executable and cmd[2:] == args and "startupinfo" not in kw
+    _as_pythonw(monkeypatch)
+    assert app_mod._no_console() and main_mod.no_console()
+    for cmd, kw in (app_mod._next_copy(args), main_mod.next_copy(args, app_dir)):
+        # run.bat by its name alone (cmd.exe would drop the quotes around a path), from the app
+        # folder; "&" never reaches cmd.exe outside quotes.
+        assert cmd == ('C:\\WINDOWS\\system32\\cmd.exe /c run.bat --port 9 --data-dir "C:\\My Apps\\R&D\\data" '
+                       '--data-dir "C:\\R&D\\\\" --after-update')
+        assert kw["cwd"] == str(app_dir) and kw["creationflags"] == 0x210
+        assert kw["startupinfo"].wShowWindow == 7 and kw["startupinfo"].dwFlags & 1  # minimised
+    # No run.bat next to main.py (a copy of the code alone): pythonw.exe starts main.py itself.
+    (app_dir / "run.bat").unlink()
+    for cmd, kw in (app_mod._next_copy(args), main_mod.next_copy(args, app_dir)):
+        assert cmd[0] == sys.executable and cmd[2:] == args and "startupinfo" not in kw
+    monkeypatch.setattr(sys, "executable", "/MonitorApp/.venv/Scripts/python.exe")
+    assert not app_mod._no_console() and not main_mod.no_console()
+
+
+WITHOUT_CONSOLE = """import runpy, sys
+sys.stdout = sys.stderr = None  # as under pythonw.exe
+sys.argv = [sys.argv[1], *sys.argv[2:]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def test_without_a_console_output_and_crashes_go_to_console_log(tmp_path):
+    data = tmp_path / "data"
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    env.pop("MONITORAPP_LAUNCHER", None)
+
+    def run(*args):
+        return subprocess.run([sys.executable, "-c", WITHOUT_CONSOLE, str(REPO_ROOT / "main.py"),
+                               "--data-dir", str(data), *args], env=env, capture_output=True, text=True, timeout=60)
+
+    proc = run("--port", "not-a-number")  # argparse refuses it: exit code 2, with the reason on stderr
+    assert proc.returncode == 2 and proc.stdout == "" and proc.stderr == ""
+    log = data / "logs" / "console.log"
+    text = log.read_text("utf-8")
+    assert "MonitorApp started" in text and "--port" in text and "invalid int value" in text
+    # The next start adds to the file; a file that got big is started over.
+    assert run("--port", "x").returncode == 2
+    assert log.read_text("utf-8").count("MonitorApp started") == 2
+    log.write_bytes(b"x" * 1_000_001)
+    assert run("--port", "x").returncode == 2
+    text = log.read_text("utf-8")
+    assert text.count("MonitorApp started") == 1 and "xxxx" not in text
+
+
+def test_with_a_console_nothing_is_redirected(tmp_path, monkeypatch):
+    main_mod = load_main_py()
+    assert main_mod.console_log(tmp_path) is None and not (tmp_path / "logs").exists()
+    # A data folder that can't be written: the app still starts, just without the file.
+    monkeypatch.setattr(sys, "stdout", None)
+    blocked = tmp_path / "file"
+    blocked.write_text("")
+    assert main_mod.console_log(blocked) is None and sys.stdout is None
