@@ -1,0 +1,35 @@
+# Starts MonitorApp with run.bat on a Windows runner and checks that it runs without a
+# console window (.github/scripts/windows_launch_check.py). The pytest suite runs on
+# Linux in cloud sessions, where run.bat and pythonw.exe can't be tried.
+
+name: Windows launch
+
+on:
+  push:
+    paths:
+      - run.bat
+      - main.py
+      - monitorapp/app.py
+      - requirements.txt
+      - .github/scripts/windows_launch_check.py
+      - .github/workflows/windows-launch.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launch:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the check uses 1.2.0's run.bat
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Start MonitorApp with run.bat and check it
+        run: python .github/scripts/windows_launch_check.py
