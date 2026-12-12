@@ -4,7 +4,7 @@
 // version starts, waits for it (updates.js reloads the page when it is back).
 
 import { store } from '../store.js';
-import { focusInside, h, openModal, setText, spinner, toast, withBusy } from '../ui.js';
+import { focusInside, h, openModal, setHref, setText, spinner, toast, withBusy } from '../ui.js';
 import { icon } from '../icons.js';
 import { fmtDate } from '../format.js';
 import { githubUrl, renderReleaseNotes } from '../release-notes.js';
@@ -112,7 +112,7 @@ export function openUpdateDialog() {
       notesBox.setAttribute('aria-label', `What’s new in ${version}`);
       const href = githubUrl(info.latest.url);
       githubLink.hidden = !href;
-      if (href) githubLink.href = href;
+      if (href) setHref(githubLink, href);
     }
     const published = Date.parse(info?.latest?.published_at || '');
     const have = info?.current || store.version;
