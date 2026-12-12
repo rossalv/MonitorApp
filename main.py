@@ -13,6 +13,11 @@ starts. pending.json says "restoring" while files are being put back, so a resto
 fails partway (a file held open) is tried again at every start until it is complete.
 This code is here, with the standard library only, because the new monitorapp package
 is the thing that failed: nothing below imports it before deciding.
+
+MonitorApp.exe updates by swapping .exe files instead (updater.py): the running one is
+renamed MonitorApp.old.exe and the new one takes its name. If the new one then fails
+before its server is up, it renames itself MonitorApp.failed.exe, puts the old one back
+under the real name and starts it, once (see _undo_failed_exe_update).
 """
 
 from __future__ import annotations
@@ -29,6 +34,11 @@ import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+# MonitorApp.exe (a PyInstaller build, see packaging/): the Python files are unpacked to
+# a temporary folder each start, so the app's own folder is the one with the .exe. The
+# data folder is there, and an update replaces the .exe (not files in ROOT).
+FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = Path(sys.executable).resolve().parent if FROZEN else ROOT
 # run.bat / run.sh start MonitorApp again on this exit code (not 3: that is abort() on
 # Windows). Same as monitorapp/updater.py; never change it.
 RESTART_EXIT_CODE = 75
@@ -41,14 +51,17 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     data_dir = _data_dir(argv)
     try:
-        _undo_unfinished_update(data_dir, wait=20.0 if "--after-update" in argv else 0.0)
+        if FROZEN:
+            _finish_cut_off_exe_update(data_dir)
+        else:
+            _undo_unfinished_update(data_dir, wait=20.0 if "--after-update" in argv else 0.0)
         return _load_app()(argv)
     except KeyboardInterrupt:
         raise
     except BaseException as exc:  # SystemExit too: a new version that rejects the old arguments
         if isinstance(exc, SystemExit) and exc.code in (None, 0, RESTART_EXIT_CODE):
             raise
-        undone = _undo_failed_update(data_dir)
+        undone = _undo_failed_exe_update(data_dir) if FROZEN else _undo_failed_update(data_dir)
         if undone is None:
             raise
         if not undone:
@@ -106,6 +119,80 @@ def _undo_failed_update(data_dir: Path) -> bool | None:
         _console(f"\n  MonitorApp {new} didn't start. Putting {old} back...")
         return _put_old_version_back(data_dir, pending,
                                      f"Version {new} didn't start, so MonitorApp went back to {old}.", error)
+    finally:
+        lock.close()
+
+
+def _own_version() -> str | None:
+    """This .exe's version (the Python files are inside it, so disk_version can't read them)."""
+    try:
+        from monitorapp import __version__
+        return __version__
+    except Exception:
+        return None
+
+
+def _exe_name_ok(name: object, exe: Path) -> bool:
+    return (isinstance(name, str) and name == Path(name).name and name.lower().endswith(".exe")
+            and name.lower() != exe.name.lower() and "/" not in name and "\\" not in name)
+
+
+def _finish_cut_off_exe_update(data_dir: Path) -> None:
+    """An .exe update stopped between putting the new .exe in place and noting it
+    (pending.json still says "installing"): if this is the new .exe, it is installed."""
+    pending = _read_pending(data_dir)
+    if not pending or pending.get("kind") != "exe" or pending.get("state") != "installing":
+        return
+    if Path(sys.executable).name == pending.get("exe") and _parse(_own_version()) is not None \
+            and _parse(_own_version()) == _parse(pending.get("to")):
+        _write_pending(data_dir, {**pending, "state": "installed"})
+
+
+def _undo_failed_exe_update(data_dir: Path) -> bool | None:
+    """The .exe failed to start. If it is the one an update just put in place, swap the
+    old one back: this .exe becomes MonitorApp.failed.exe (Windows lets a running .exe be
+    renamed) and MonitorApp.old.exe gets the real name. True: start it again; False:
+    swapping failed; None: this wasn't right after an update."""
+    pending = _read_pending(data_dir)
+    exe = Path(sys.executable).resolve()
+    if not pending or pending.get("kind") != "exe" or pending.get("state") != "installed" \
+            or exe.name != pending.get("exe") or not _exe_name_ok(pending.get("old"), exe):
+        return None
+    version = _own_version()
+    if version is not None and _parse(version) != _parse(pending.get("to")):
+        return None
+    old = exe.with_name(pending["old"])
+    if not old.is_file():
+        return None
+    error = "".join(traceback.format_exception_only(*sys.exc_info()[:2])).strip()[:300]
+    new_version, old_version = pending.get("to"), pending.get("from")
+    lock = _lock(data_dir, 5.0)
+    if lock is None:
+        return None
+    try:
+        traceback.print_exc()
+        _console(f"\n  MonitorApp {new_version} didn't start. Putting {old_version} back...")
+        failed = exe.with_name(f"{exe.stem}.failed{exe.suffix}")
+        try:
+            try:
+                os.remove(failed)
+            except FileNotFoundError:
+                pass
+            os.replace(exe, failed)
+            try:
+                os.replace(old, exe)
+            except OSError:
+                os.replace(failed, exe)
+                raise
+        except OSError as exc:
+            _console(f"  That didn't work ({exc}). Start {old.name} in {exe.parent} instead, or download "
+                     "MonitorApp again from https://github.com/rossalv/MonitorApp/releases (keep your data folder).")
+            return False
+        message = f"Version {new_version} didn't start, so MonitorApp went back to {old_version}."
+        _write_pending(data_dir, {**pending, "state": "rolled_back", "message": message, "error": error,
+                                  "failed": failed.name})
+        _console(f"  {message}")
+        return True
     finally:
         lock.close()
 
@@ -250,7 +337,7 @@ def _data_dir(argv: list[str]) -> Path:
             found = Path(argv[i + 1])
     if found is None:
         env = os.environ.get("MONITORAPP_DATA")
-        found = Path(env).expanduser() if env else ROOT / "data"
+        found = Path(env).expanduser() if env else APP_DIR / "data"
     try:
         return found.resolve()
     except OSError:
@@ -299,8 +386,9 @@ def restart_args(argv: list[str], data_dir: Path) -> list[str]:
 
 
 def no_console() -> bool:
-    """Started by run.bat with pythonw.exe: Python without a console window."""
-    return sys.platform == "win32" and Path(sys.executable).name.lower() == "pythonw.exe"
+    """Started by run.bat with pythonw.exe (Python without a console window), or the
+    .exe, which is built without one."""
+    return sys.platform == "win32" and (FROZEN or Path(sys.executable).name.lower() == "pythonw.exe")
 
 
 def _cmd_quote(arg: str) -> str:
@@ -319,6 +407,11 @@ def next_copy(args: list[str], root: Path = ROOT) -> tuple[list[str] | str, dict
     quotes around a path that starts its command), in a minimised window, which closes
     by itself unless run.bat has a problem to show. app.py has the same."""
     kwargs: dict = {"cwd": str(root), "stdin": subprocess.DEVNULL}
+    if FROZEN:  # the .exe itself; it has no console to give a window to
+        kwargs["cwd"] = str(APP_DIR)
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return [sys.executable, *args], kwargs
     if no_console() and (root / "run.bat").is_file():
         show = subprocess.STARTUPINFO()
         show.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -413,5 +506,16 @@ def _error_box(text: str) -> None:
         pass
 
 
+def _version_check(out: str) -> int:
+    """MonitorApp.exe --version-check FILE: what the updater runs to check a downloaded
+    .exe before it swaps it in. Import the whole app, write the version to FILE, quit."""
+    import monitorapp.app  # noqa: F401  (a build that misses a module fails here)
+    from monitorapp import __version__
+    Path(out).write_text(__version__, "utf-8")
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--version-check":
+        sys.exit(_version_check(sys.argv[2]))
     sys.exit(_main_without_console() if sys.stdout is None or sys.stderr is None else main())

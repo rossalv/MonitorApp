@@ -1,0 +1,5 @@
+# What packaging/build_exe.py needs to build MonitorApp.exe, on top of requirements.txt.
+# Pinned, so that every release is built the same way; update them on purpose.
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pillow==13.0.0  # turns the app's PNG icon into the .exe's icon

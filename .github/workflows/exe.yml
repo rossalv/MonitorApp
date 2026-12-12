@@ -1,0 +1,53 @@
+# Builds MonitorApp.exe on a Windows runner (packaging/build_exe.py) and checks it
+# (.github/scripts/exe_check.py): it starts without a console, has everything it needs,
+# and the update swap and going back work. The .exe is kept as a run artifact for a few
+# days, to try before a release. The release workflow attaches it to each release.
+
+name: Windows exe
+
+on:
+  push:
+    paths:
+      - main.py
+      - monitorapp/**
+      - requirements.txt
+      - packaging/**
+      - .github/scripts/exe_check.py
+      - .github/scripts/windows_launch_check.py
+      - .github/workflows/exe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build MonitorApp.exe
+        run: |
+          python -m pip install --disable-pip-version-check -q -r requirements.txt -r packaging/requirements.txt
+          python packaging/build_exe.py
+
+      - name: Scan it with Microsoft Defender
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File "$PWD\dist\MonitorApp.exe" -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { Write-Output "::warning::Defender flagged MonitorApp.exe (exit code $LASTEXITCODE)"; exit 1 }
+
+      - name: Start it and check it
+        run: python .github/scripts/exe_check.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MonitorApp-exe
+          path: dist/MonitorApp.exe
+          retention-days: 7

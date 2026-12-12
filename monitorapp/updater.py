@@ -6,7 +6,7 @@ are constants that no setting, environment variable or API request can change. R
 go straight to GitHub (a system HTTPS_PROXY is fine; a task's proxy list never is) with
 TLS verified.
 
-Installing (on the PC only; not from a git clone or the .exe):
+Installing from the Python files (on the PC only; not from a git clone):
 
 1. download the release zip (https on GitHub's hosts only, every redirect included; at
    most 40 MB) to ``data/updates/<tag>.zip``
@@ -26,11 +26,20 @@ The data folder, .venv, venv and .git are never read, written or deleted. After 
 restart ``after_start()`` reports the result to the UI. If the new version fails before
 its server is up, main.py puts the backup back (see there): that code can't live here,
 in the package that just failed.
+
+Installing as MonitorApp.exe (a PyInstaller build, see packaging/build_exe.py): the
+release's ``MonitorApp.exe`` asset is downloaded instead (via GitHub's API, at most
+200 MB, its size and SHA-256 as GitHub lists them), and checked by running it with
+``--version-check`` (it must start, and say the tag's version). Windows lets a running
+.exe be renamed but not replaced, so the running one becomes ``MonitorApp.old.exe``, the
+new one takes its name, and the app restarts into it. The new version deletes the old
+.exe once it is up; if it fails before that, main.py swaps them back (see there).
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import http.client
 import json
 import logging
@@ -40,7 +49,9 @@ import re
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -61,7 +72,9 @@ log = logging.getLogger("monitorapp.updater")
 # Where updates come from. Constants on purpose (tests monkeypatch them).
 REPO = "rossalv/MonitorApp"
 API_BASE = "https://api.github.com"
-ALLOWED_HOSTS = {"api.github.com", "codeload.github.com", "github.com"}
+# Release files (the .exe) are served from GitHub's own storage hosts after a redirect.
+ALLOWED_HOSTS = {"api.github.com", "codeload.github.com", "github.com", "release-assets.githubusercontent.com",
+                 "objects.githubusercontent.com"}
 SCHEME = "https"  # every request and every redirect hop
 
 # run.bat / run.sh start MonitorApp again on this exit code. Not 3: on Windows abort()
@@ -81,6 +94,8 @@ CHECK_DEADLINE_S = 60.0  # in all: a connection that trickles can't hold a check
 DOWNLOAD_DEADLINE_S = 600.0
 MAX_API_BYTES = 1024 * 1024
 MAX_DOWNLOAD = 40 * 1024 * 1024
+MAX_EXE_DOWNLOAD = 200 * 1024 * 1024
+EXE_CHECK_TIMEOUT_S = 120.0  # a one-file .exe unpacks itself first; antivirus scans it
 MAX_UNPACKED = 100 * 1024 * 1024
 MAX_FILES = 5000
 MAX_NOTES = 20_000
@@ -92,7 +107,8 @@ KEEP_OUT = (".venv", "venv", ".git")  # never touched in the app folder (nor the
 STALE_DIRS = ("monitorapp", "tests", "docs")  # the only places old files are deleted from
 
 GIT_CLONE = "You're running from a git clone. Run git pull to update."
-FROZEN = "Updates for the .exe come later."
+EXE_ASSET = "MonitorApp.exe"  # the release file the .exe updates from
+NO_EXE = "This release has no MonitorApp.exe yet. Try again in a few minutes."
 NO_APP_FILES = "MonitorApp can't find its own files to update. Download the new version from GitHub."
 ON_PHONE = "Install updates on the PC."
 BUSY_STATES = ("downloading", "verifying", "installing", "restarting")
@@ -226,7 +242,30 @@ def _release_info(data: dict) -> dict | None:
     published = data.get("published_at")
     return {"tag": tag, "version": text, "name": _clip(data.get("name"), 200) or f"MonitorApp {text}",
             "notes": _clip(data.get("body"), MAX_NOTES), "url": url,
-            "published_at": published if isinstance(published, str) and len(published) <= 40 else None}
+            "published_at": published if isinstance(published, str) and len(published) <= 40 else None,
+            "exe": _exe_asset(data.get("assets"))}
+
+
+def _exe_asset(assets: Any) -> dict | None:
+    """The release's MonitorApp.exe: {"id", "size", "sha256" (None if GitHub gave none)},
+    or None if it has none (yet: the workflow uploads it after publishing)."""
+    for asset in assets if isinstance(assets, list) else []:
+        if isinstance(asset, dict) and asset.get("name") == EXE_ASSET and asset.get("state", "uploaded") == "uploaded":
+            return _clean_exe(asset)
+    return None
+
+
+def _clean_exe(asset: Any) -> dict | None:
+    if not isinstance(asset, dict):
+        return None
+    aid, size = asset.get("id"), asset.get("size")
+    if not (type(aid) is int and aid > 0 and type(size) is int and 0 < size <= MAX_EXE_DOWNLOAD):
+        return None
+    digest = asset.get("digest") if "digest" in asset else asset.get("sha256")
+    if isinstance(digest, str) and digest.startswith("sha256:"):
+        digest = digest[7:]
+    sha256 = digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+    return {"id": aid, "size": size, "sha256": sha256}
 
 
 def fetch_latest(etag: str = "") -> tuple[bool, dict | None, str]:
@@ -275,17 +314,51 @@ def download(tag: str, dest_dir: Path, progress: Callable[[float | None], None] 
     """Download the release's zip to ``dest_dir/<tag>.zip`` (via ``.zip.part``)."""
     if parse_version(tag) is None:
         raise UpdateError("That isn't a release MonitorApp can install")
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    part, final = dest_dir / f"{tag}.zip.part", dest_dir / f"{tag}.zip"
-    too_big = f"The download is bigger than {MAX_DOWNLOAD // (1024 * 1024)} MB, far more than a MonitorApp release"
+    return _download(f"{API_BASE}/repos/{REPO}/zipball/{quote(tag)}", {}, dest_dir / f"{tag}.zip", MAX_DOWNLOAD,
+                     f"GitHub doesn't have the files for {tag}", progress)
+
+
+def download_exe(release: dict, dest_dir: Path, progress: Callable[[float | None], None] | None = None) -> Path:
+    """Download the release's MonitorApp.exe to ``dest_dir/MonitorApp-<version>.exe``:
+    exactly the size GitHub lists, and its SHA-256 when GitHub lists one."""
+    asset = _clean_exe(release.get("exe"))
+    version = release.get("version")
+    if asset is None or parse_version(version) is None:
+        raise UpdateError(NO_EXE)
+    final = dest_dir / f"MonitorApp-{version}.exe"
+    path = _download(f"{API_BASE}/repos/{REPO}/releases/assets/{asset['id']}", {"Accept": "application/octet-stream"},
+                     final, MAX_EXE_DOWNLOAD, NO_EXE, progress)
+    try:
+        size = path.stat().st_size
+        if size != asset["size"]:
+            raise UpdateError("The download was cut off. Try again")
+        if asset["sha256"]:
+            digest = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != asset["sha256"]:
+                raise UpdateError("The download isn't the file GitHub lists for this release (its checksum differs)")
+    except BaseException:
+        _remove(path)
+        raise
+    return path
+
+
+def _download(url: str, headers: dict, final: Path, limit: int, not_found: str,
+              progress: Callable[[float | None], None] | None) -> Path:
+    """Download ``url`` to ``final`` (via ``<final>.part``), at most ``limit`` bytes."""
+    final.parent.mkdir(parents=True, exist_ok=True)
+    part = final.with_name(final.name + ".part")
+    too_big = f"The download is bigger than {limit // (1024 * 1024)} MB, far more than a MonitorApp release"
     deadline = time.monotonic() + DOWNLOAD_DEADLINE_S
     try:
-        with _open(f"{API_BASE}/repos/{REPO}/zipball/{quote(tag)}", {}, DOWNLOAD_TIMEOUT_S) as resp:
+        with _open(url, headers, DOWNLOAD_TIMEOUT_S) as resp:
             try:
                 total = int(resp.headers.get("Content-Length") or 0) or None
             except ValueError:
                 total = None
-            if total and total > MAX_DOWNLOAD:
+            if total and total > limit:
                 raise UpdateError(too_big)
             got = 0
             if progress:
@@ -296,7 +369,7 @@ def download(tag: str, dest_dir: Path, progress: Callable[[float | None], None] 
                     if not chunk:
                         break
                     got += len(chunk)
-                    if got > MAX_DOWNLOAD:
+                    if got > limit:
                         raise UpdateError(too_big)
                     if time.monotonic() > deadline:
                         raise UpdateError(f"The download was too slow and was stopped after "
@@ -311,7 +384,7 @@ def download(tag: str, dest_dir: Path, progress: Callable[[float | None], None] 
     except urllib.error.HTTPError as exc:
         exc.close()
         if exc.code == 404:
-            raise UpdateError(f"GitHub doesn't have the files for {tag}") from None
+            raise UpdateError(not_found) from None
         raise UpdateError(_http_problem(exc)) from None
     except UpdateError:
         raise
@@ -328,6 +401,78 @@ def download(tag: str, dest_dir: Path, progress: Callable[[float | None], None] 
             part.unlink()
         except OSError:
             pass
+
+
+# ------------------------------------------------------------------------------ the .exe
+def frozen_exe() -> Path | None:
+    """The .exe this copy runs as (a PyInstaller build), or None: run from the Python files."""
+    return Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+
+
+def old_exe_name(exe: Path) -> str:
+    """What the running .exe is renamed to during an update: MonitorApp.old.exe."""
+    return f"{exe.stem}.old{exe.suffix}"
+
+
+def exe_version(path: Path) -> str:
+    """Start the .exe with --version-check (see main.py): it imports the whole app,
+    writes its __version__ to a file and quits. Raises UpdateError if it can't."""
+    fd, name = tempfile.mkstemp(prefix="monitorapp-version-", suffix=".txt")
+    os.close(fd)
+    out = Path(name)
+    kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                    "cwd": str(path.parent)}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    blocked = "Antivirus may have blocked it: allow MonitorApp.exe, or download it from GitHub"
+    try:
+        try:
+            rc = subprocess.run([str(path), "--version-check", str(out)], timeout=EXE_CHECK_TIMEOUT_S,
+                                **kwargs).returncode
+        except subprocess.TimeoutExpired:
+            raise UpdateError(f"The new MonitorApp.exe didn't answer in time. {blocked}") from None
+        except OSError as exc:
+            raise UpdateError(f"The new MonitorApp.exe couldn't be started ({exc.strerror or exc}). {blocked}") \
+                from None
+        try:
+            found = out.read_text("utf-8").strip()[:40]
+        except (OSError, ValueError):
+            found = ""
+        if rc != 0 or not found:
+            raise UpdateError(f"The new MonitorApp.exe didn't start (exit code {rc}). {blocked}")
+        return found
+    finally:
+        _remove(out)
+
+
+def check_exe(path: Path, version: str) -> None:
+    """A downloaded MonitorApp.exe: a Windows program that starts and is ``version``."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(2)
+    except OSError as exc:
+        raise UpdateError(f"Couldn't read the download ({exc.strerror or exc}). Antivirus may have removed it") \
+            from None
+    if head != b"MZ":
+        raise UpdateError("The download isn't a Windows program")
+    found = exe_version(path)
+    if parse_version(found) is None or parse_version(found) != parse_version(version):
+        raise UpdateError(f"The MonitorApp.exe in this release says it is {found!r}, not {version}")
+
+
+def stage_exe(new: Path, exe: Path) -> Path:
+    """Copy the checked download next to the running .exe (the same drive, so that
+    putting it in place is a rename): ``.MonitorApp.exe.new``."""
+    staged = exe.with_name(f".{exe.name}.new")
+    try:
+        shutil.copyfile(new, staged)
+        if os.name != "nt":
+            os.chmod(staged, 0o755)
+    except OSError as exc:
+        _remove(staged)
+        raise UpdateError(f"Couldn't write next to MonitorApp.exe ({exc.strerror or exc}). "
+                          "Move MonitorApp.exe (with its data folder) to a folder of your own") from None
+    return staged
 
 
 # ------------------------------------------------------------------------- the zip file
@@ -835,12 +980,13 @@ class Updater:
                  publish: Callable[[str, Any], None] | None = None,
                  log_fn: Callable[[str, str], Any] | None = None, app_root: Path | None = None,
                  current: str | None = None, first_delay: float = FIRST_CHECK_DELAY_S,
-                 tick: float = AUTO_TICK_S):
+                 tick: float = AUTO_TICK_S, exe: Path | None = None):
         self.data_dir = Path(data_dir)
         self.updates_dir = self.data_dir / "updates"
         self.cache_file = self.data_dir / "update.json"
         self.pending_file = self.updates_dir / "pending.json"
         self.app_root = Path(app_root) if app_root is not None else APP_ROOT
+        self._exe_path = Path(exe) if exe is not None else None  # tests; else frozen_exe()
         self.current = current or __version__
         self._get_settings = get_settings or (lambda: {})
         self._publish_fn = publish or (lambda event, data: None)
@@ -873,6 +1019,8 @@ class Updater:
         if not (isinstance(latest, dict) and parse_version(latest.get("tag")) is not None
                 and all(isinstance(latest.get(k), str) for k in ("version", "name", "notes", "url"))):
             latest = None
+        else:
+            latest = {**latest, "exe": _clean_exe(latest.get("exe"))}
         result = cache.get("last_result")
         if not (isinstance(result, dict) and isinstance(result.get("message"), str)):
             result = None
@@ -891,9 +1039,13 @@ class Updater:
         except OSError:
             log.exception("Could not save update.json")
 
+    def exe(self) -> Path | None:
+        """The .exe to update, or None: this copy runs from the Python files."""
+        return self._exe_path or frozen_exe()
+
     def cannot_install_reason(self) -> str | None:
-        if getattr(sys, "frozen", False):
-            return FROZEN
+        if self.exe() is not None:
+            return None
         if (self.app_root / ".git").exists():
             return GIT_CLONE
         if not ((self.app_root / "main.py").is_file() and (self.app_root / "monitorapp").is_dir()):
@@ -1059,8 +1211,8 @@ class Updater:
             release = dict(latest)
             self._install = {"state": "downloading", "progress": None, "error": None}
             self._last_progress = (-1.0, 0.0)
-            self._worker = threading.Thread(target=self._install_worker, args=(release,), name="update-install",
-                                            daemon=True)
+            worker = self._install_exe_worker if self.exe() is not None else self._install_worker
+            self._worker = threading.Thread(target=worker, args=(release,), name="update-install", daemon=True)
             self._worker.start()
         self.publish()
         return self.status()
@@ -1155,6 +1307,90 @@ class Updater:
             self._log("info", f"Removed (not in {version}): {shown}")
         return True
 
+    def _install_exe_worker(self, release: dict) -> None:
+        version = release["version"]
+        exe = self.exe()
+        assert exe is not None
+        new: Path | None = None
+        staged: Path | None = None
+        self._log("info", f"Downloading MonitorApp {version}...")
+        try:
+            if not release.get("exe"):
+                raise UpdateError(NO_EXE)
+            new = download_exe(release, self.updates_dir, self._progress)
+            self._set_install("verifying")
+            check_exe(new, version)
+            with self._lock:
+                if self._closed:
+                    raise UpdateError("MonitorApp was closed")
+                self._install = {"state": "installing", "progress": None, "error": None}
+            self.publish()
+            staged = stage_exe(new, exe)
+        except Exception as exc:
+            if not isinstance(exc, UpdateError):
+                log.exception("Update failed")
+            message = _failed(str(exc) if isinstance(exc, UpdateError) else f"{type(exc).__name__}: {exc}")
+            self._log("error", message)
+            self._set_install("failed", error=message)
+            for path in (new, staged):
+                if path is not None:
+                    _remove(path)
+            return
+        try:
+            self.stop_monitors()
+        except Exception:
+            log.exception("Could not stop the monitors cleanly")
+        self._apply_exe(exe, staged, version)
+        _remove(new)
+        self._set_install("restarting")
+        time.sleep(0.5)
+        self.on_restart()
+
+    def _apply_exe(self, exe: Path, staged: Path, version: str) -> bool:
+        """Rename the running .exe to MonitorApp.old.exe and put the new one in its place."""
+        old = exe.with_name(old_exe_name(exe))
+        pending = {"kind": "exe", "from": self.current, "to": version, "exe": exe.name, "old": old.name,
+                   "state": "installing", "at": now_iso()}
+
+        def failed(reason: str) -> bool:
+            message = _failed(reason)
+            self._log("error", message)
+            self._set_result(False, self.current, version, message)
+            _remove(staged)
+            return False
+
+        try:
+            write_json(self.pending_file, pending)
+        except OSError as exc:
+            return failed(f"Couldn't write to the data folder: {exc.strerror or exc}")
+        try:
+            _remove(old)  # left over from an update that couldn't delete it
+            _replace(exe, old)
+        except OSError as exc:
+            _remove(self.pending_file)
+            return failed(f"Couldn't rename MonitorApp.exe ({exc.strerror or exc})")
+        try:
+            _replace(staged, exe)
+        except OSError as exc:
+            try:
+                _replace(old, exe)
+            except OSError:  # pending.json stays "installing"; the message says what to do
+                message = (f"Update failed: couldn't put the new MonitorApp.exe in place ({exc.strerror or exc}), "
+                           f"nor the old one back. Start {old.name} in {exe.parent} and rename it {exe.name}.")
+                self._log("error", message)
+                self._set_result(False, self.current, version, message)
+                _remove(staged)
+                return False
+            _remove(self.pending_file)
+            return failed(f"Couldn't put the new MonitorApp.exe in place ({exc.strerror or exc})")
+        pending["state"] = "installed"
+        try:
+            write_json(self.pending_file, pending)
+        except OSError:
+            log.exception("Could not mark the update as installed")
+        self._log("info", f"Installed MonitorApp {version}. Restarting...")
+        return True
+
     # -- after a restart -------------------------------------------------------------------
     def after_start(self) -> dict | None:
         """Once the server is up: finish what the last update left in pending.json (mark
@@ -1168,7 +1404,7 @@ class Updater:
             return None
         old, new = str(pending.get("from") or "?"), str(pending.get("to") or "?")
         state = pending.get("state")
-        if state in ("installing", "restoring"):
+        if state in ("installing", "restoring") and pending.get("kind") != "exe":
             # main.py couldn't put the old files back before this start (it said why in the
             # console). It tries again at every start, so this isn't done: keep the backup.
             message = (f"The update to {new} didn't work and some of {old}'s files couldn't be put back yet. "
@@ -1197,8 +1433,40 @@ class Updater:
             log.exception("Could not mark the update as done")
         backup = pending.get("backup")
         self.prune(backup if isinstance(backup, str) else None)
+        if pending.get("kind") == "exe":
+            self._remove_old_exes(pending)
         self.publish()
         return dict(self._cache["last_result"])
+
+    def _remove_old_exes(self, pending: dict) -> None:
+        """After an .exe update: delete the .exe it replaced (or, after going back, the one
+        that failed). The copy that ran it may take a moment to let go of the file."""
+        exe = self.exe()
+        if exe is None:
+            return
+        names = [pending.get("old"), pending.get("failed")]
+        paths = [exe.with_name(n) for n in names
+                 if isinstance(n, str) and n.lower().endswith(".exe") and n == Path(n).name
+                 and n.lower() != exe.name.lower()]
+
+        def remove() -> None:
+            for _ in range(60):
+                left = []
+                for path in paths:
+                    try:
+                        os.remove(path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        left.append(path)
+                if not left:
+                    return
+                paths[:] = left
+                time.sleep(0.5)
+            log.warning("Could not delete %s", ", ".join(str(p) for p in paths))
+
+        if paths:
+            threading.Thread(target=remove, name="remove-old-exe", daemon=True).start()
 
     def prune(self, keep: str | None = None) -> None:
         """Delete old backups (keep ``keep``, else the newest) and leftover downloads."""
@@ -1221,7 +1489,7 @@ class Updater:
         except OSError:
             return
         for path in entries:
-            if path.is_file() and path.name.endswith((".zip", ".zip.part")):
+            if path.is_file() and path.name.endswith((".zip", ".zip.part", ".exe", ".exe.part")):
                 _remove(path)
 
 

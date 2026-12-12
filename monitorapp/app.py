@@ -189,9 +189,15 @@ def _restart_args(argv: list[str], data_dir: Path) -> list[str]:
     return [*out, "--data-dir", str(data_dir), "--after-update"]
 
 
+def _frozen() -> bool:
+    """Running as MonitorApp.exe (a PyInstaller build, see packaging/)."""
+    return bool(getattr(sys, "frozen", False))
+
+
 def _no_console() -> bool:
-    """Started by run.bat with pythonw.exe: Python without a console window."""
-    return sys.platform == "win32" and Path(sys.executable).name.lower() == "pythonw.exe"
+    """Started by run.bat with pythonw.exe (Python without a console window), or the
+    .exe, which is built without one."""
+    return sys.platform == "win32" and (_frozen() or Path(sys.executable).name.lower() == "pythonw.exe")
 
 
 def _cmd_quote(arg: str) -> str:
@@ -211,6 +217,13 @@ def _next_copy(args: list[str]) -> tuple[list[str] | str, dict]:
     by itself unless run.bat has a problem to show. main.py has the same for its crash
     guard."""
     kwargs: dict = {"cwd": str(APP_ROOT), "stdin": subprocess.DEVNULL}
+    if _frozen():  # the .exe itself, from its own folder; it has no console to give a window to
+        kwargs["cwd"] = str(Path(sys.executable).resolve().parent)
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        return [sys.executable, *args], kwargs
     if _no_console() and (APP_ROOT / "run.bat").is_file():
         show = subprocess.STARTUPINFO()
         show.dwFlags |= subprocess.STARTF_USESHOWWINDOW

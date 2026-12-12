@@ -136,6 +136,7 @@ class FakeGitHub:
         self.cut_off = False
         self.drip: float = 0.0  # > 0: send the zip 200 bytes at a time, this many seconds apart
         self.hits: list[tuple[str, dict]] = []
+        self.assets: dict[int, bytes] = {}  # release files by asset id (served after a redirect)
         gh = self
 
         class H(BaseHTTPRequestHandler):
@@ -183,6 +184,14 @@ class FakeGitHub:
         if m and self.redirect:
             return 302, {"Location": self.redirect.format(base=self.base, port=self.port, tag=m[1]),
                          "Content-Length": "0"}, b""
+        m = re.fullmatch(f"/repos/{REPO}/releases/assets/([0-9]+)", h.path)
+        if m and int(m[1]) in self.assets and h.headers.get("Accept") == "application/octet-stream":
+            return 302, {"Location": f"{self.base}/storage/{m[1]}?sig=x", "Content-Length": "0"}, b""
+        m = re.fullmatch("/storage/([0-9]+)[?]sig=x", h.path)
+        if m and int(m[1]) in self.assets:
+            data = self.assets[int(m[1])]
+            return 200, {"Content-Type": "application/octet-stream", "Content-Length": str(len(data))}, data
+        m = re.fullmatch(f"/repos/{REPO}/zipball/(.+)", h.path)
         m = m or re.fullmatch("/codeload/(.+)", h.path)
         if m and m[1] in self.zips:
             data = self.zips[m[1]]
@@ -356,11 +365,12 @@ def test_offline(gh, app_dir, monkeypatch):
 
 def test_only_github_over_https_is_ever_asked(monkeypatch):
     assert REAL == ("rossalv/MonitorApp", "https://api.github.com",
-                    {"api.github.com", "codeload.github.com", "github.com"}, "https")
+                    {"api.github.com", "codeload.github.com", "github.com", "release-assets.githubusercontent.com",
+                     "objects.githubusercontent.com"}, "https")
     monkeypatch.setattr(upd, "ALLOWED_HOSTS", REAL[2])
     monkeypatch.setattr(upd, "SCHEME", REAL[3])
     for url in ("https://api.github.com/repos/x", "https://codeload.github.com/a/b/legacy.zip/refs/tags/v1",
-                "https://github.com/rossalv/MonitorApp"):
+                "https://github.com/rossalv/MonitorApp", "https://release-assets.githubusercontent.com/x?sig=1"):
         upd._check_url(url)
     for url in ("http://api.github.com/repos/x", "https://evil.example/x", "https://github.com.evil.example/x",
                 "https://user:pw@github.com/x", "ftp://github.com/x", "https://raw.githubusercontent.com/x",
@@ -910,7 +920,7 @@ def test_a_download_or_check_that_trickles_is_stopped(gh, tmp_path, monkeypatch)
         upd.fetch_latest()
 
 
-def test_a_git_clone_or_the_exe_is_not_updated(gh, app_dir, monkeypatch):
+def test_a_git_clone_is_not_updated(gh, app_dir, monkeypatch):
     gh.zips["v1.2.0"] = make_zip(NEW)
     u = make_updater(app_dir)
     u.check()
@@ -922,11 +932,6 @@ def test_a_git_clone_or_the_exe_is_not_updated(gh, app_dir, monkeypatch):
         u.install("1.2.0")
     assert exc.value.status == 409 and str(exc.value) == upd.GIT_CLONE
     (app_dir / ".git").rmdir()
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    assert u.status()["cannot_install_reason"] == "Updates for the .exe come later."
-    with pytest.raises(ApiError):
-        u.install("1.2.0")
-    monkeypatch.setattr(sys, "frozen", False)
     assert u.status()["can_install"] is True
     assert u.status(remote=True)["cannot_install_reason"] == "Install updates on the PC."
     assert gh.paths() == [f"/repos/{REPO}/releases/latest"]  # nothing was downloaded
@@ -1550,3 +1555,247 @@ def test_with_a_console_nothing_is_redirected(tmp_path, monkeypatch):
     blocked = tmp_path / "file"
     blocked.write_text("")
     assert main_mod.console_log(blocked) is None and sys.stdout is None
+
+
+# =====================================================================================
+# MonitorApp.exe: updates swap the .exe
+# =====================================================================================
+NEW_EXE = b"MZ" + b"new MonitorApp 1.2.0" * 100
+OLD_EXE = b"MZ" + b"old MonitorApp 1.1.0" * 100
+
+
+def exe_asset(data: bytes = NEW_EXE, aid: int = 77, **kw) -> dict:
+    import hashlib
+    return {"id": aid, "name": "MonitorApp.exe", "state": "uploaded", "size": len(data),
+            "digest": "sha256:" + hashlib.sha256(data).hexdigest(), **kw}
+
+
+@pytest.fixture
+def exe_app(tmp_path, gh, monkeypatch):
+    """MonitorApp.exe 1.1.0 with its data folder next to it; GitHub has 1.2.0's .exe.
+    Running a downloaded .exe (--version-check) is faked: it 'says' what ``said`` holds."""
+    folder = tmp_path / "My Apps"
+    folder.mkdir()
+    exe = folder / "MonitorApp.exe"
+    exe.write_bytes(OLD_EXE)
+    gh.release = release_json(assets=[{"id": 5, "name": "notes.txt", "size": 3}, exe_asset()])
+    gh.assets[77] = NEW_EXE
+    said = {"version": "1.2.0", "ran": []}
+
+    def fake_version(path):
+        said["ran"].append(Path(path).read_bytes())
+        if said["version"] is None:
+            raise upd.UpdateError("The new MonitorApp.exe didn't start (exit code 1). Antivirus may have blocked it")
+        return said["version"]
+
+    monkeypatch.setattr(upd, "exe_version", fake_version)
+    return SimpleNamespace(folder=folder, exe=exe, data=folder / "data", said=said,
+                           updater=lambda current="1.1.0": upd.Updater(folder / "data", current=current, exe=exe))
+
+
+def test_the_exe_asset_is_read_from_the_release():
+    info = upd._release_info(release_json(assets=[exe_asset()]))
+    assert info["exe"] == {"id": 77, "size": len(NEW_EXE), "sha256": exe_asset()["digest"][7:]}
+    for assets in (None, [], [exe_asset(name="MonitorApp.zip")], [exe_asset(state="starter")],
+                   [exe_asset(id="77")], [exe_asset(size=0)], [exe_asset(size=10**10)], ["x"]):
+        assert upd._release_info(release_json(assets=assets))["exe"] is None, assets
+    assert upd._release_info(release_json(assets=[exe_asset(digest="md5:x")]))["exe"]["sha256"] is None
+
+
+def test_the_exe_can_install_and_a_check_caches_its_file(exe_app):
+    u = exe_app.updater()
+    status = u.check()
+    assert status["available"] and status["can_install"] and status["cannot_install_reason"] is None
+    assert upd.read_json(exe_app.data / "update.json", {})["latest"]["exe"]["id"] == 77
+    assert exe_app.updater().status()["available"]  # from the cache
+
+
+def test_an_exe_update_swaps_the_exe_and_the_new_one_cleans_up(exe_app, gh):
+    u = exe_app.updater()
+    stopped = []
+    u.stop_monitors = lambda: stopped.append(True)
+    status = install_and_wait(u)
+    assert status["install"]["state"] == "restarting" and stopped == [True]
+    assert exe_app.said["ran"] == [NEW_EXE]  # the download was started before the swap
+    assert exe_app.exe.read_bytes() == NEW_EXE
+    assert (exe_app.folder / "MonitorApp.old.exe").read_bytes() == OLD_EXE
+    assert sorted(p.name for p in exe_app.folder.iterdir()) == ["MonitorApp.exe", "MonitorApp.old.exe", "data"]
+    pending = upd.read_json(exe_app.data / "updates" / "pending.json", {})
+    assert {k: pending[k] for k in ("kind", "from", "to", "exe", "old", "state")} == {
+        "kind": "exe", "from": "1.1.0", "to": "1.2.0", "exe": "MonitorApp.exe", "old": "MonitorApp.old.exe",
+        "state": "installed"}
+    assert [p.name for p in (exe_app.data / "updates").iterdir()] == ["pending.json"]  # the download is gone
+    assert f"/repos/{REPO}/releases/assets/77" in gh.paths() and not any("zipball" in p for p in gh.paths())
+    assert dict(gh.hits)[f"/repos/{REPO}/releases/assets/77"]["accept"] == "application/octet-stream"
+
+    new = exe_app.updater(current="1.2.0")
+    assert new.after_start() == {"ok": True, "from": "1.1.0", "to": "1.2.0", "message": "Updated to 1.2.0"}
+    wait_for(lambda: not (exe_app.folder / "MonitorApp.old.exe").exists())
+    assert sorted(p.name for p in exe_app.folder.iterdir()) == ["MonitorApp.exe", "data"]
+    assert upd.read_json(exe_app.data / "updates" / "pending.json", {})["state"] == "done"
+
+
+@pytest.mark.parametrize("problem, message", [
+    ("checksum", "isn't the file GitHub lists for this release"),
+    ("size", "The download was cut off"),
+    ("not_windows", "The download isn't a Windows program"),
+    ("other_version", "says it is '1.1.9', not 1.2.0"),
+    ("does_not_start", "Antivirus may have blocked it"),
+    ("no_exe", "This release has no MonitorApp.exe yet"),
+])
+def test_a_bad_exe_download_changes_nothing(exe_app, gh, problem, message):
+    if problem == "checksum":
+        gh.assets[77] = NEW_EXE[:-1] + b"!"
+    elif problem == "size":
+        gh.release = release_json(assets=[exe_asset(size=len(NEW_EXE) + 1, digest=None)])
+    elif problem == "not_windows":
+        gh.assets[77] = b"#!" + NEW_EXE[2:]
+        gh.release = release_json(assets=[exe_asset(gh.assets[77])])
+    elif problem == "other_version":
+        exe_app.said["version"] = "1.1.9"
+    elif problem == "does_not_start":
+        exe_app.said["version"] = None
+    elif problem == "no_exe":
+        gh.release = release_json()
+    u = exe_app.updater()
+    stopped = []
+    u.stop_monitors = lambda: stopped.append(True)
+    status = install_and_wait(u)
+    assert status["install"]["state"] == "failed" and message in status["install"]["error"]
+    assert status["install"]["error"].endswith("Nothing was changed.")
+    assert stopped == [] and exe_app.exe.read_bytes() == OLD_EXE
+    assert sorted(p.name for p in exe_app.folder.iterdir()) == ["MonitorApp.exe", "data"]
+    assert list((exe_app.data / "updates").glob("*")) == []
+
+
+def test_an_exe_that_cannot_be_put_in_place_puts_the_old_one_back(exe_app, monkeypatch):
+    real = upd._replace
+
+    def replace(src, dst):
+        if Path(src).name == ".MonitorApp.exe.new":
+            raise PermissionError(13, "Access is denied")
+        real(src, dst)
+
+    monkeypatch.setattr(upd, "_replace", replace)
+    u = exe_app.updater()
+    install_and_wait(u)
+    result = u.status()["last_result"]
+    assert result["ok"] is False and "Access is denied" in result["message"]
+    assert result["message"].endswith("Nothing was changed.")
+    assert exe_app.exe.read_bytes() == OLD_EXE
+    assert sorted(p.name for p in exe_app.folder.iterdir()) == ["MonitorApp.exe", "data"]
+    assert not (exe_app.data / "updates" / "pending.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a shell script as the .exe")
+def test_exe_version_runs_the_exe_with_version_check(tmp_path, monkeypatch):
+    fake = tmp_path / "MonitorApp-1.2.0.exe"
+
+    def script(body: str) -> Path:
+        fake.write_text("#!/bin/sh\n" + body + "\n")
+        fake.chmod(0o755)
+        return fake
+
+    assert upd.exe_version(script('[ "$1" = --version-check ] && printf 1.2.0 > "$2"')) == "1.2.0"
+    with pytest.raises(upd.UpdateError, match="didn't start .exit code 3."):
+        upd.exe_version(script("exit 3"))
+    monkeypatch.setattr(upd, "EXE_CHECK_TIMEOUT_S", 0.5)
+    with pytest.raises(upd.UpdateError, match="didn't answer in time"):
+        upd.exe_version(script("sleep 5"))
+    fake.unlink()
+    with pytest.raises(upd.UpdateError, match="couldn't be started"):
+        upd.exe_version(fake)
+
+
+def frozen_main(monkeypatch, exe: Path, version: str = "1.2.0"):
+    main_mod = load_main_py()
+    monkeypatch.setattr(main_mod, "FROZEN", True)
+    monkeypatch.setattr(main_mod, "APP_DIR", exe.parent)
+    monkeypatch.setattr(main_mod, "_own_version", lambda: version)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    started = []
+    monkeypatch.setattr(main_mod.subprocess, "Popen", lambda cmd, **kw: started.append((cmd, kw)))
+    monkeypatch.delenv("MONITORAPP_LAUNCHER", raising=False)
+    return main_mod, started
+
+
+def test_a_new_exe_that_fails_to_start_swaps_the_old_one_back(exe_app, monkeypatch):
+    u = exe_app.updater()
+    install_and_wait(u)
+    main_mod, started = frozen_main(monkeypatch, exe_app.exe)
+
+    def broken():
+        raise ImportError("No module named 'monitorapp.monitors.shopify'")
+
+    monkeypatch.setattr(main_mod, "_load_app", broken)
+    assert main_mod.main(["--data-dir", str(exe_app.data)]) == 0
+    assert exe_app.exe.read_bytes() == OLD_EXE
+    assert (exe_app.folder / "MonitorApp.failed.exe").read_bytes() == NEW_EXE
+    assert not (exe_app.folder / "MonitorApp.old.exe").exists()
+    assert len(started) == 1 and started[0][0] == [str(exe_app.exe), "--data-dir", str(exe_app.data),
+                                                   "--after-update"]
+    pending = upd.read_json(exe_app.data / "updates" / "pending.json", {})
+    assert pending["state"] == "rolled_back" and pending["failed"] == "MonitorApp.failed.exe"
+    assert "No module named" in pending["error"]
+
+    old = exe_app.updater(current="1.1.0")  # the old .exe starts again
+    assert old.after_start() == {"ok": False, "from": "1.1.0", "to": "1.2.0",
+                                 "message": "Version 1.2.0 didn't start, so MonitorApp went back to 1.1.0."}
+    wait_for(lambda: not (exe_app.folder / "MonitorApp.failed.exe").exists())
+    assert sorted(p.name for p in exe_app.folder.iterdir()) == ["MonitorApp.exe", "data"]
+    # It doesn't go back and forth: the next failure is just a failure.
+    with pytest.raises(ImportError):
+        main_mod.main(["--data-dir", str(exe_app.data)])
+    assert len(started) == 1
+
+
+def test_the_exe_guard_leaves_other_failures_alone(exe_app, monkeypatch):
+    main_mod, started = frozen_main(monkeypatch, exe_app.exe)
+
+    def broken():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(main_mod, "_load_app", broken)
+    with pytest.raises(RuntimeError):  # no update at all
+        main_mod.main(["--data-dir", str(exe_app.data)])
+    install_and_wait(exe_app.updater())
+    monkeypatch.setattr(sys, "executable", str(exe_app.folder / "MonitorApp.old.exe"))
+    with pytest.raises(RuntimeError):  # the old .exe, started by hand
+        main_mod.main(["--data-dir", str(exe_app.data)])
+    monkeypatch.setattr(sys, "executable", str(exe_app.exe))
+    monkeypatch.setattr(main_mod, "_own_version", lambda: "1.1.0")
+    with pytest.raises(RuntimeError):  # not the version the update put there
+        main_mod.main(["--data-dir", str(exe_app.data)])
+    assert started == [] and exe_app.exe.read_bytes() == NEW_EXE
+
+
+def test_an_exe_update_cut_off_after_the_swap_counts_as_installed(exe_app, monkeypatch):
+    install_and_wait(exe_app.updater())
+    pending_file = exe_app.data / "updates" / "pending.json"
+    upd.write_json(pending_file, {**upd.read_json(pending_file, {}), "state": "installing"})
+    main_mod, _ = frozen_main(monkeypatch, exe_app.exe)
+    monkeypatch.setattr(main_mod, "_load_app", lambda: lambda argv: 0)
+    assert main_mod.main(["--data-dir", str(exe_app.data)]) == 0
+    assert upd.read_json(pending_file, {})["state"] == "installed"
+    assert exe_app.updater(current="1.2.0").after_start()["ok"] is True
+
+
+def test_the_exe_keeps_its_data_folder_next_to_it_and_restarts_itself(tmp_path, monkeypatch):
+    exe = tmp_path / "Apps" / "MonitorApp.exe"
+    main_mod, _ = frozen_main(monkeypatch, exe)
+    monkeypatch.delenv("MONITORAPP_DATA", raising=False)
+    assert main_mod._data_dir([]) == exe.parent / "data"
+    cmd, kwargs = main_mod.next_copy(["--after-update"])
+    assert cmd == [str(exe), "--after-update"] and kwargs["cwd"] == str(exe.parent)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert app_mod.default_data_dir() == exe.parent / "data"
+    cmd, kwargs = app_mod._next_copy(["--after-update"])
+    assert cmd == [str(exe), "--after-update"] and kwargs["cwd"] == str(exe.parent)
+
+
+def test_version_check_writes_the_version(tmp_path):
+    out = tmp_path / "v.txt"
+    proc = subprocess.run([sys.executable, str(REPO_ROOT / "main.py"), "--version-check", str(out)],
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert out.read_text() == __version__
