@@ -184,9 +184,10 @@ def test_404_means_not_a_shopify_store():
             monitor.check()
 
 
-def test_a_store_on_its_password_page_is_waited_for_without_errors():
+@pytest.mark.parametrize("locked_mode", ["password", "password401"])
+def test_a_store_on_its_password_page_is_waited_for_without_errors(locked_mode):
     store = FakeShopify([make_product(1, "Old Tee")])
-    store.mode = "password"
+    store.mode = locked_mode
     with serve(store.handle) as base:
         monitor, cap = start(base)
         monitor.check()   # no exception: the engine keeps its normal pace and shows no error
@@ -206,6 +207,17 @@ def test_a_store_on_its_password_page_is_waited_for_without_errors():
     assert alert.links == [{"label": "Store", "url": base}, {"label": "Cart", "url": f"{base}/cart"}]
     assert monitor.state["seeded"] and "password_up" not in monitor.state
     assert cap.status == "Watching 1 product on Mock & Co"
+
+
+def test_a_401_that_is_not_a_password_page_is_still_an_error():
+    store = FakeShopify([make_product(1)])
+    store.shopify_headers = False
+    store.fail_pages = {1: [401]}
+    with serve(store.handle) as base:
+        monitor, cap = start(base)
+        with pytest.raises(HttpError, match="HTTP 401"):
+            monitor.check()
+        assert "password_up" not in monitor.state
 
 
 def test_a_drop_behind_the_password_page_alerts_the_keyword_matches():

@@ -33,7 +33,8 @@ def make_product(pid: int, title: str | None = None, *, sizes=("8", "9", "10"), 
 class FakeShopify:
     """State the tests change between checks.
 
-    mode: "ok" | "password" (redirects to /password) | "html" (bot wall page) |
+    mode: "ok" | "password" (redirects to /password) | "password401" (answers 401, as Shopify
+          does today) | "html" (bot wall page) |
           "429" | "404"
     """
 
@@ -77,6 +78,8 @@ class FakeShopify:
             return 404, {"Content-Type": "text/plain"}, b"not found"
         if self.mode == "password":
             return 302, {"Location": "/password"}, b""
+        if self.mode == "password401":
+            return html_response("<html><body>Opening soon. Enter store password</body></html>", status=401)
         if self.mode == "html":
             return html_response("<html><body>Checking your browser…</body></html>")
         if self.mode == "429":

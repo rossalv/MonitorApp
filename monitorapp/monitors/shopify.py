@@ -346,7 +346,7 @@ class ShopifyMonitor(BaseMonitor):
             params["_"] = now_ms()
         endpoint = self.opts["endpoint"]
         resp = self.http.get(self.base + endpoint, params=params)
-        if urlsplit(resp.url).path.rstrip("/").endswith("/password"):
+        if urlsplit(resp.url).path.rstrip("/").endswith("/password") or _password_protected(resp):
             raise _StoreLocked()
         if resp.status == 404:
             raise MonitorError(f"{self.host}{urlsplit(endpoint).path} returned 404 — this isn't a Shopify "
@@ -571,6 +571,14 @@ def _served_by_shopify(resp) -> bool:
     """Shopify marks its responses (also error pages) with its own headers."""
     headers = resp.headers
     return any(h in headers for h in _SHOPIFY_HEADERS) or "shopify" in headers.get("powered-by", "").lower()
+
+
+def _password_protected(resp) -> bool:
+    """Shopify answers the product feed of a store behind its password page with HTTP 401
+    (older stores redirect to /password instead, which the caller checks)."""
+    if resp.status != 401:
+        return False
+    return _served_by_shopify(resp) or "password" in resp.text.lower()
 
 
 def _not_shopify_message(host: str, resp) -> str:
