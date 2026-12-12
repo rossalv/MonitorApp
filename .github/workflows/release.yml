@@ -1,0 +1,88 @@
+# Publishes a GitHub release when main gets a new version.
+#
+# Push a commit to main that sets monitorapp/__init__.py's __version__ to a version
+# with no release yet, together with its notes in docs/releases/<version>.md. This
+# workflow then runs the tests, checks the release zip the way the in-app updater
+# will, and publishes release v<version> ("MonitorApp <version>") on that commit.
+# Every user's Update button installs the newest release, so nothing is published
+# when a check fails. A version that already has a release is skipped.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - monitorapp/__init__.py
+      - docs/releases/**
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Is there a new version?
+        id: version
+        run: |
+          version=$(python -c "import monitorapp; print(monitorapp.__version__)")
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::__version__ is \"$version\": the updater only installs x.y.z versions"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --silent 2> /dev/null; then
+            echo "Release v$version already exists: nothing to publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "::error::Tag v$version exists without a release. Publish it by hand on GitHub, or delete the tag."
+            exit 1
+          fi
+          notes="docs/releases/$version.md"
+          if ! grep -q '[^[:space:]]' "$notes" 2>/dev/null; then
+            echo "::error::$notes is missing or empty: write the release notes there and push again"
+            exit 1
+          fi
+          echo "Publishing v$version with the notes in $notes"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install the test requirements
+        if: steps.version.outputs.publish == 'true'
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Run the tests
+        if: steps.version.outputs.publish == 'true'
+        run: python -m pytest -q
+
+      - name: Check the release zip like the updater will
+        if: steps.version.outputs.publish == 'true'
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          git archive --format=zip --prefix="MonitorApp-$version/" -o "$RUNNER_TEMP/release.zip" HEAD
+          python -c "import sys; from pathlib import Path; from monitorapp import updater; \
+            b = updater.check_zip(Path(sys.argv[1]), sys.argv[2]); print(f'OK: {b.version}, {len(b.files)} files')" \
+            "$RUNNER_TEMP/release.zip" "$version"
+
+      - name: Publish the release
+        if: steps.version.outputs.publish == 'true'
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "MonitorApp $version" \
+            --notes-file "docs/releases/$version.md"

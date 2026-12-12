@@ -152,3 +152,9 @@ py -m pytest -q
 Tests run against local fake stores and a fake Discord webhook. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit together, the
 HTTP API, and how to add a store type.
+
+**Releasing:** set the new `__version__` in `monitorapp/__init__.py`, write the notes in
+`docs/releases/<version>.md` and push both to `main`. The
+[Release workflow](.github/workflows/release.yml) runs the tests, checks the release zip
+like the updater will and publishes `v<version>`, which every copy of MonitorApp then
+offers as an update.
