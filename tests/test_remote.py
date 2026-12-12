@@ -667,7 +667,7 @@ def test_a_phone_on_the_network(pc):
 
 
 def test_the_app_starts_phone_access_when_it_is_on_and_stops_it_at_quit(tmp_path, dummy, monkeypatch):
-    monkeypatch.setattr(app_mod, "open_app_window", lambda url, data_dir: None)
+    monkeypatch.setattr(app_mod, "open_app_window", lambda url, data_dir, theme=None: None)
     data, port, remote_port = tmp_path / "data", closed_port(), closed_port()
     data.mkdir()
     (data / "settings.json").write_text(json.dumps({"remote_access": True, "remote_port": remote_port}))

@@ -1305,7 +1305,7 @@ def test_the_app_restarts_into_the_new_version_and_the_window_reconnects(gh, app
     monkeypatch.setattr(upd, "APP_ROOT", app_dir)
     monkeypatch.setenv("MONITORAPP_LAUNCHER", "1")
     windows: list[str] = []
-    monkeypatch.setattr(app_mod, "open_app_window", lambda url, data_dir: windows.append(url))
+    monkeypatch.setattr(app_mod, "open_app_window", lambda url, data_dir, theme=None: windows.append(url))
     data, port = tmp_path / "appdata", closed_port()
     args = ["--browser", "--port", str(port), "--data-dir", str(data)]
 
