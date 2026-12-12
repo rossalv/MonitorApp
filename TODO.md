@@ -77,14 +77,15 @@ what the console showed goes to `data/logs/console.log`. Still to do:
 
 ### [ ] Window that matches the app's theme
 
-The window's title bar stays light grey in dark mode.
+The Edge/Chrome app window now opens with a title bar in the app's background colour
+(a browser theme given to the window's own profile when it starts). Still open:
 
-- The next release already tells the window the app's colour (`theme-color`) whenever
-  the theme changes, which Edge/Chrome app windows use for their title bar. Check it on
-  Windows first.
+- Check it on Windows with Edge (tested with Chrome only so far).
+- Switching theme inside the app changes the title bar the next time the window opens,
+  not at once. `theme-color` can't do it: Edge/Chrome only use it for installed web apps.
 - Full fix: show the app in its own native window (pywebview, bundled in the `.exe`) and
   draw the title bar inside the app (drag area, minimise / maximise / close), like
-  Discord or Spotify, so it matches dark and light exactly.
+  Discord or Spotify, so it matches dark and light exactly and changes at once.
 
 ## Ideas to consider
 
