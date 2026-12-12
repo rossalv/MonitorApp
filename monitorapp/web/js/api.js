@@ -63,7 +63,7 @@ export const api = {
 };
 
 const EVENT_NAMES = ['hello', 'tasks', 'tasks_removed', 'tasks_reordered', 'log', 'alert', 'alert_updated',
-  'alerts_cleared', 'settings', 'proxies', 'discord_health', 'remote'];
+  'alerts_cleared', 'settings', 'proxies', 'discord_health', 'remote', 'update'];
 
 /**
  * Open the live event stream. `onEvent(name, data)` gets every event, including

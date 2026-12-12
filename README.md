@@ -109,13 +109,30 @@ is on.
   the alerts it missed are marked "Not sent to Discord" in Activity. Fix the webhook in
   Settings and press **Send test**.
 
+## Updating
+
+From version 1.1.0 on, MonitorApp updates itself in one click. It checks GitHub for a new
+release when it starts and once a day (turn this off, or check right away, in Settings →
+Updates). When one is out, **Update available** shows up next to the version: read what's
+new and press **Update and restart**. Your tasks stop for a few seconds and start again on
+the new version; settings, tasks, webhook and paired phones are kept. The files it
+replaced are kept in `data/updates/` and, if the new version doesn't start, MonitorApp
+goes back to the old one by itself.
+
+- **Running from a git clone?** Use `git pull` instead (Settings → Updates says so too).
+- **Coming from 1.0.0?** 1.0.0 has no update button, so this one move is by hand:
+  download the latest release, unzip it into a new folder, copy the `data` folder from
+  your old MonitorApp folder into it (that keeps your tasks, settings and webhook), and
+  start it with `run.bat` (`run.sh` on macOS / Linux). Updates after that are one click.
+
 ## Your data
 
 Everything lives in the `data/` folder next to `main.py`: `settings.json` (includes your
 webhook), `tasks.json`, `proxies.json`, `alerts.json`, `state/` (what each task has
-seen), `devices.json` (paired phones; it never holds anything a phone could sign in with)
-and `logs/monitorapp.log`. To make a task forget what it has seen and record the store
-again from scratch (without alerts), open it and press **Reset what this task has seen**.
+seen), `devices.json` (paired phones; it never holds anything a phone could sign in with),
+`logs/monitorapp.log` and `updates/` (the files the last update replaced). To make a task
+forget what it has seen and record the store again from scratch (without alerts), open it
+and press **Reset what this task has seen**.
 The PC's own dashboard only listens on `127.0.0.1`. Other devices on your network can't reach
 MonitorApp unless you turn on **Phone access**: then it also listens on your network on a
 second port (8676), and only phones you paired can use it.

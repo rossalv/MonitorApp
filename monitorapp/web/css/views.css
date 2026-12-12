@@ -764,6 +764,115 @@ a.alert-title:hover .alert-title-icon { color: var(--accent-text); }
 .pair-hint .icon { flex: none; margin-top: 2px; color: var(--accent-text); }
 .pair-hint strong { color: var(--text-2); font-weight: 600; }
 
+/* Settings → Updates */
+.update-status { display: flex; align-items: flex-start; gap: 14px; }
+.update-status-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--raised);
+  color: var(--muted);
+}
+.update-status-icon.is-ok { background: var(--green-soft); color: var(--green-text); }
+.update-status-icon.is-new { background: var(--accent-soft); color: var(--accent-text); }
+.update-status-icon.is-warn { background: var(--amber-soft); color: var(--amber-text); }
+.update-status-icon.is-bad { background: var(--red-soft); color: var(--red-text); }
+.update-status-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.update-status-title { padding-top: 1px; color: var(--text); font-size: 14px; font-weight: 600; line-height: 1.4; }
+.update-status-meta { display: flex; flex-wrap: wrap; gap: 0 6px; color: var(--muted); font-size: 12.5px; }
+.update-status-meta > span + span::before { content: "·"; margin-right: 6px; color: var(--faint); }
+.update-status-text > .update-bar { max-width: 360px; margin: 8px 0 2px; }
+.update-status-text > .inline-result { margin-top: 6px; }
+.update-status .inline-result.is-info { color: var(--text-2); }
+.update-status .inline-result.is-info .icon { color: var(--accent-text); }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.update-banner { display: none; }
+
+/* A progress bar: determinate (style width) or .is-indeterminate */
+.update-bar { position: relative; height: 6px; overflow: hidden; border-radius: 999px; background: var(--raised); }
+.update-bar-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 0;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width .3s var(--ease);
+}
+.update-bar.is-indeterminate .update-bar-fill { width: 40%; transition: none; animation: indeterminate 1.2s var(--ease) infinite; }
+
+/* The update dialog */
+.update-dialog .modal-body { padding-bottom: 20px; }
+.update-details { display: flex; flex-direction: column; gap: 14px; }
+.release-notes {
+  max-height: min(400px, 46vh);
+  overflow: auto;
+  padding: 14px 18px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--raised) 35%, var(--surface));
+  overscroll-behavior: contain;
+}
+.release-notes:focus-visible { outline-offset: 1px; border-radius: var(--radius); }
+.release-notes-text { color: var(--text-2); font-size: 13.5px; line-height: 1.6; overflow-wrap: anywhere; }
+.release-notes-text > * + * { margin-top: 10px; }
+.release-notes-text > h3, .release-notes-text > h4 { margin-top: 18px; color: var(--text); line-height: 1.35; }
+.release-notes-text > :first-child { margin-top: 0; }
+.release-notes-text h3 { font-size: 15px; }
+.release-notes-text h4 { font-size: 13.5px; }
+.release-notes-text ul, .release-notes-text ol { margin-bottom: 0; padding-left: 22px; }
+.release-notes-text li + li, .release-notes-text li > ul, .release-notes-text li > ol { margin-top: 4px; }
+.release-notes-text li::marker { color: var(--faint); }
+.release-notes-text blockquote { margin: 10px 0 0; padding: 2px 0 2px 12px; border-left: 3px solid var(--border-strong); color: var(--muted); }
+.release-notes-text pre {
+  margin-bottom: 0;
+  padding: 9px 12px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.release-notes-text pre code { padding: 0; border: 0; background: none; font-size: inherit; }
+/* `code` that wraps onto the next line gets its box on both lines */
+.release-notes-text :not(pre) > code { -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.release-notes-text hr { height: 0; margin: 14px 0 0; border: 0; border-top: 1px solid var(--border); }
+.release-notes-text a { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 2px; }
+.release-notes-text a:hover { text-decoration-color: currentColor; }
+.release-link { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; margin-top: -4px; font-size: 12.5px; font-weight: 550; }
+.update-keep { display: flex; gap: 8px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.update-keep .icon { flex: none; margin-top: 2px; }
+.update-reason { margin: 0; }
+.update-reason p { text-wrap: pretty; }
+
+.update-progress { display: flex; flex-direction: column; gap: 18px; padding: 4px 0 2px; }
+.update-progress:focus { outline: none; }
+.update-steps { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.update-step { display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: 13.5px; font-weight: 550; }
+.update-step-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+}
+.update-step.is-done { color: var(--text-2); }
+.update-step.is-done .update-step-mark { border-color: transparent; background: var(--green-soft); color: var(--green-text); }
+.update-step.is-current { color: var(--text); font-weight: 600; }
+.update-step.is-current .update-step-mark { border-color: transparent; }
+.update-step-detail { margin-left: auto; color: var(--muted); font-size: 12.5px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.update-progress-note { color: var(--muted); font-size: 12.5px; line-height: 1.5; text-wrap: pretty; }
+.update-progress-note.is-slow { color: var(--amber-text); }
+
 /* =========================================================================================
    Narrower windows
    ========================================================================================= */

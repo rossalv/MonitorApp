@@ -3,7 +3,7 @@
 //
 // Topics: reset, tasks {changed?, removed?, reordered?}, logs {added}, logs-cleared,
 //         alerts {added}, alert-updated {alert}, alerts-cleared, settings, proxies,
-//         discord-health, remote, connection, unread
+//         discord-health, remote, update, connection, unread
 
 const LOG_LIMIT = 1500;
 export const ALERT_LIMIT = 300; // the server keeps this many too
@@ -45,6 +45,7 @@ class Store {
     this.discordHealth = NO_HEALTH; // ok: null = nothing sent yet, false = alerts aren't reaching Discord
     this.remote = NO_REMOTE; // phone access: listener status, addresses, paired devices, pairing
     this.client = LOCAL_CLIENT; // this window: the PC's own dashboard, or a paired phone {remote, device}
+    this.update = null; // the in-app updater's status (GET /api/update), null if the server has none
     this.tasks = new Map();
     this.order = [];
     this.proxyLists = [];
@@ -79,6 +80,7 @@ class Store {
     this.discordHealth = boot.discord_health || NO_HEALTH;
     this.remote = { ...NO_REMOTE, ...(boot.remote || {}) };
     this.client = { ...LOCAL_CLIENT, ...(boot.client || {}) };
+    this.update = boot.update || null;
     this.tasks = new Map((boot.tasks || []).map((t) => [t.id, t]));
     this.order = (boot.tasks || []).map((t) => t.id);
     this.proxyLists = boot.proxy_lists || [];
@@ -135,6 +137,9 @@ class Store {
         break;
       case 'remote':
         this.setRemote(data);
+        break;
+      case 'update':
+        this.setUpdate(data);
         break;
       default:
         break;
@@ -229,6 +234,11 @@ class Store {
   setRemote(remote) {
     this.remote = { ...NO_REMOTE, ...(remote || {}) };
     this.emit('remote');
+  }
+
+  setUpdate(update) {
+    this.update = update && typeof update === 'object' ? update : null;
+    this.emit('update');
   }
 
   /** This window is a paired phone (the server's remote listener), not the PC's own dashboard. */

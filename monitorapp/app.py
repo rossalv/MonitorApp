@@ -8,6 +8,11 @@ Window, in order of preference:
 
 One copy runs per data folder: a second launch finds the running one (its port is in
 ``data/instance.json``) and just opens its window.
+
+After an in-app update (updater.py) the app restarts itself: it exits with
+RESTART_EXIT_CODE, which run.bat / run.sh (MONITORAPP_LAUNCHER=1) answer by starting it
+again; started any other way it starts the new copy itself, with --after-update so that
+copy waits for this one to let go of the data folder.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from .engine import Engine
 from .events import EventBus
 from .server import App, make_server
 from .storage import Storage
+from .updater import (APP_ROOT, RESTART_EXIT_CODE, clear_restart_info, read_restart_info, save_restart_info)
 from .util import write_json
 
 log = logging.getLogger("monitorapp")
@@ -135,6 +141,53 @@ def _open_running_copy(data_dir: Path, args: argparse.Namespace) -> int:
         time.sleep(0.5)
 
 
+def _lock_after_update(data_dir: Path, wait: float = 20.0):
+    """--after-update: the copy that is restarting may still be saving and quitting,
+    so wait for it to let go of the data folder (instead of handing over to it)."""
+    deadline = time.monotonic() + wait
+    lock = _lock_data_dir(data_dir)
+    while lock is None and time.monotonic() < deadline:
+        time.sleep(0.25)
+        lock = _lock_data_dir(data_dir)
+    return lock
+
+
+def _restart_args(argv: list[str], data_dir: Path) -> list[str]:
+    """The same arguments for the next copy, with the data folder as an absolute path
+    (the copy starts in the app folder, where a relative one would mean another folder)
+    and --after-update. main.py has the same for its crash guard."""
+    out: list[str] = []
+    skip = False
+    for arg in argv:
+        name = arg.split("=", 1)[0]
+        if skip:
+            skip = False
+        elif len(name) >= 3 and "--data-dir".startswith(name):  # argparse takes --data for --data-dir too
+            skip = "=" not in arg
+        elif arg != "--after-update":
+            out.append(arg)
+    return [*out, "--data-dir", str(data_dir), "--after-update"]
+
+
+def _start_again(argv: list[str], data_dir: Path) -> int:
+    """Restart without a launcher (py main.py): start a new copy, detached from this
+    one, which waits for this one to quit."""
+    cmd = [sys.executable, str(APP_ROOT / "main.py"), *_restart_args(argv, data_dir)]
+    kwargs: dict = {"cwd": str(APP_ROOT), "stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":  # its own console window, like the one it replaces
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | \
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **kwargs)
+    except OSError as exc:
+        _console(f"  Could not start {APP_NAME} again ({exc}). Start it again yourself to finish the update.")
+        return 1
+    _console(f"  Starting {APP_NAME} again...")
+    return 0
+
+
 def _on_console_close(callback) -> object | None:
     """Windows: closing the console window, logging off or shutting down ends the
     process without any signal Python waits for, so nothing would be saved. Run
@@ -209,22 +262,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, default=None, help="where settings, tasks and state live")
     parser.add_argument("--no-window", action="store_true", help="don't open a window (server only)")
     parser.add_argument("--browser", action="store_true", help="use a browser window even if pywebview is installed")
+    parser.add_argument("--after-update", action="store_true", help=argparse.SUPPRESS)  # see _start_again
     parser.add_argument("-v", "--verbose", action="store_true")
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
 
     data_dir = (args.data_dir or default_data_dir()).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
-    lock = _lock_data_dir(data_dir)
+    lock = _lock_after_update(data_dir) if args.after_update else _lock_data_dir(data_dir)
     if lock is None:
         return _open_running_copy(data_dir, args)
     handlers = setup_logging(data_dir, args.verbose)  # only now: one process per log file
     try:
-        return _run(args, data_dir)
+        rc = _run(args, data_dir)
     finally:
         for h in handlers:
             logging.getLogger().removeHandler(h)
             h.close()
         lock.close()
+    if rc == RESTART_EXIT_CODE and os.environ.get("MONITORAPP_LAUNCHER") != "1":
+        return _start_again(argv, data_dir)
+    return rc
 
 
 def _run(args: argparse.Namespace, data_dir: Path) -> int:
@@ -239,17 +297,25 @@ def _run(args: argparse.Namespace, data_dir: Path) -> int:
                  f"  backup tools), then start MonitorApp again. Data folder: {data_dir}\n")
         return 1
     stop_event = threading.Event()
+    restart = threading.Event()  # an update was installed (or failed): quit, then start again
     app = App(engine, on_shutdown=stop_event.set)
-    server = make_server(app, port=args.port)
+    updater = app.updater
+    # Restarted by an update: the browser window of the copy before is still open, on its port.
+    restarted = read_restart_info(data_dir)
+    server = make_server(app, port=(restarted or {}).get("port") or args.port)
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/"
     instance_file = data_dir / INSTANCE_FILE
     write_json(instance_file, {"port": port, "pid": os.getpid()})
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5}, name="http", daemon=True).start()
+    update_result = updater.after_start()  # the server is up: an update that just happened worked
     engine.start()
     app.remote.apply()  # phone access: listens on the network only while it is turned on
+    updater.start()  # checks for updates soon, then once a day (unless turned off)
 
     _console(f"\n  {APP_NAME} {__version__} is running at {url}")
+    if update_result:
+        _console(f"  {update_result['message']}")
     remote = app.remote.status()
     if remote["listening"]:
         urls = ", ".join(a["url"] for a in remote["addresses"])
@@ -273,27 +339,65 @@ def _run(args: argparse.Namespace, data_dir: Path) -> int:
     console_closing = threading.Event()
     saved = threading.Event()
     used_webview = False
+    window = "none"  # how the window was shown: none | webview | browser (stays open across a restart)
+    stop_lock = threading.Lock()
+    monitors_stopped = False
+
+    def _close_webview() -> None:
+        if used_webview:  # the main thread is inside webview.start(): close its window
+            try:
+                import webview  # type: ignore
+                for w in list(webview.windows):
+                    w.destroy()
+            except Exception:
+                pass
 
     def _console_closed() -> None:  # runs on a Windows thread; must return within ~5 s
         console_closing.set()
         stop_event.set()
-        if used_webview:  # the main thread is inside webview.start(): close its window
-            try:
-                import webview  # type: ignore
-                for window in list(webview.windows):
-                    window.destroy()
-            except Exception:
-                pass
+        _close_webview()
         saved.wait(4.5)
+
+    def _stop_monitors() -> None:
+        """Quit and the updater share this: phones off, tasks stopped, state saved,
+        queued Discord alerts sent (or kept for the next start). Runs once."""
+        nonlocal monitors_stopped
+        with stop_lock:
+            if monitors_stopped:
+                return
+            monitors_stopped = True
+            _console("  Stopping monitors...")
+            app.remote.close()  # phones can't change anything while we quit
+            if engine.notifier.pending():
+                _console(f"  Sending {engine.notifier.pending()} queued Discord alert(s)...")
+            if console_closing.is_set():  # Windows gives us about 5 s in all
+                engine.shutdown(timeout=1.5, discord_timeout=1.5)
+            else:
+                engine.shutdown()
+
+    def _restart() -> None:
+        if stop_event.is_set():  # Quit came first: the new version starts next time
+            return
+        restart.set()
+        stop_event.set()
+        _close_webview()
+
+    updater.stop_monitors = _stop_monitors
+    updater.on_restart = _restart
 
     global _console_handler
     _console_handler = _on_console_close(_console_closed)
 
-    if not args.no_window and not args.browser:
+    if restarted and restarted.get("window") == "browser" and restarted.get("port") == port:
+        window = "browser"  # the window from before the restart reconnects by itself
+        _console("  The app window reconnects by itself.")
+    elif not args.no_window and not args.browser:
         try:
             import webview  # type: ignore
 
             used_webview = True
+            window = "webview"
+            clear_restart_info(data_dir)
             webview.create_window(APP_NAME, url, width=1320, height=860, min_size=(980, 640),
                                   background_color="#0b0d12")
             webview.start()  # blocks until the window is closed
@@ -302,23 +406,20 @@ def _run(args: argparse.Namespace, data_dir: Path) -> int:
             if used_webview:
                 log.warning("pywebview failed (%s); using a browser window instead", exc)
             used_webview = False
-    if not args.no_window and not used_webview:
+            window = "none"
+    if not args.no_window and window == "none":
+        window = "browser"
         open_app_window(url, data_dir)
+    clear_restart_info(data_dir)  # only now: if this version fails before, the one put back still needs it
 
     try:
         while not stop_event.wait(0.5):
             pass
     except KeyboardInterrupt:
         pass
-    _console("  Stopping monitors...")
+    updater.close()  # an update that is changing files finishes first
     server.closing = True
-    app.remote.close()  # phones can't change anything while we quit
-    if engine.notifier.pending():
-        _console(f"  Sending {engine.notifier.pending()} queued Discord alert(s)...")
-    if console_closing.is_set():  # Windows gives us about 5 s in all
-        engine.shutdown(timeout=1.5, discord_timeout=1.5)
-    else:
-        engine.shutdown()
+    _stop_monitors()
     try:
         instance_file.unlink()
     except OSError:
@@ -326,5 +427,9 @@ def _run(args: argparse.Namespace, data_dir: Path) -> int:
     saved.set()
     server.shutdown()
     server.server_close()
+    if restart.is_set():
+        save_restart_info(data_dir, window, port)
+        _console(f"  Restarting {APP_NAME}...")
+        return RESTART_EXIT_CODE
     _console("  Bye!")
     return 0

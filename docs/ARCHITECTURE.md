@@ -7,12 +7,13 @@ recommended (browser TLS fingerprint, far fewer 429s). With *Phone access* on, a
 phone can use the same UI over the home network or Tailscale (see below).
 
 ```
-main.py                     entry point (py main.py / run.bat)
+main.py                     entry point (py main.py / run.bat); puts the old version back if an update fails to start
 monitorapp/
   app.py                    starts engine + server + window, CLI flags, one copy per data folder
   engine.py                 tasks, proxy lists, settings; one thread per running task
   server.py                 stdlib HTTP server: JSON API + SSE + static UI (local and phone listeners)
   remote.py                 phone access: pairing codes, paired devices, the phone listener's life
+  updater.py                in-app updates: GitHub release check, download, checks, install, restart
   storage.py                JSON files in data/ (settings, tasks, proxies, alerts, state/)
   events.py                 event bus -> SSE, in-memory log & alert history
   http.py                   HttpClient (curl_cffi or urllib), proxies, errors
@@ -211,6 +212,79 @@ UDP-connect trick toward 8.8.8.8 and 100.100.100.100 (which only looks up a rout
 is sent). Loopback, link-local and public addresses are left out. Re-read on every request
 for the status.
 
+### Updates
+
+`updater.py` installs the newest GitHub release of `rossalv/MonitorApp`. The repository
+and hosts are constants (`REPO`, `API_BASE`, `ALLOWED_HOSTS`, `SCHEME = "https"`): no
+setting, environment variable or request can change them. Requests use urllib directly
+(a system proxy is fine, a task's proxy list never is), TLS verified (system certificates
+plus certifi's), `User-Agent: MonitorApp/<version>`.
+
+* **Check**: `GET /repos/rossalv/MonitorApp/releases/latest` (GitHub leaves out drafts and
+  prereleases) with the cached ETag; tags `v1.2.0` / `1.2.0` only (ASCII digits). The
+  result is cached in `data/update.json` (`last_checked`, `etag`, `latest`, `skipped`,
+  `last_result`). The app checks 20 s after it starts and then every 24 h (an hour after
+  a failed check) while `settings.update_check` is on; a manual check runs at most once a
+  minute. A check gives up after 60 s in all. Offline, rate limits (60 an hour without a
+  token) and junk answers become plain messages in `check_error`.
+* **Download** (`POST /api/update/install`, PC only): the release zipball, every redirect
+  hop https and on `ALLOWED_HOSTS` (checked before it is followed), at most 40 MB and 10
+  minutes (a connection that trickles can't hold it forever), streamed to
+  `data/updates/<tag>.zip.part`, then renamed. GitHub's zipball often has no size, so
+  `install.progress` is then `null` (the UI shows a moving bar).
+* **Checks before anything changes**: one top folder (stripped); no absolute paths, `..`,
+  drive letters, backslashes, `:`, control characters, Windows device names (`CON`,
+  `NUL`, `COM1`..., also `nul.txt` and `nul .txt`), 8.3 short names (`VENV~1`), trailing
+  dots/spaces, links, encrypted entries or names that differ only by case; at most 5000
+  files and 100 MB unpacked; every CRC; `main.py`, `run.bat`, `run.sh`,
+  `requirements.txt`, `monitorapp/__init__.py` and `monitorapp/app.py` present; exactly
+  one `__version__ = "x.y.z"` in its `monitorapp/__init__.py` (read with `ast`, never
+  run) equal to the tag; every `.py` outside `tests/` compiles on this Python
+  (`compile()` only: a `main.py` with a syntax error would take the crash guard down with
+  it). Entries under `data/`, `.venv/`, `venv/` and `.git/` are ignored.
+* **Install**: refused in a git clone ("Run git pull") and in a frozen .exe. App folder =
+  the parent of the `monitorapp` package; the data folder, `.venv`, `venv` and `.git` are
+  never touched. Identical files are skipped (run.bat may be running). A file renamed
+  only in case gets the release's name. Every file that will be overwritten or deleted
+  is copied to `data/updates/backup-<old>/files/` with a `backup.json` list (replaced,
+  deleted, added, new folders) first. Then the monitors stop as on Quit (state saved,
+  queued Discord alerts sent), `data/updates/pending.json` (`{from, to, backup, state:
+  "installing"}`) is written, files are written via a temp file + `os.replace` in the
+  same folder (`monitorapp/__init__.py`, the version, last), and old files the release
+  doesn't have are deleted, only under `monitorapp/`, `tests/` and `docs/`, never through
+  a link, junction or mount point or outside the app folder (`__pycache__` is left
+  alone). Any error puts the backup back (in reverse order) and removes added files and
+  folders ("Update failed: <reason>. Nothing was changed."); the app then restarts on the
+  old version. Quitting during the download cancels the update.
+* **Restart**: `pending.json` becomes `installed` and the app exits with code 75
+  (`RESTART_EXIT_CODE`; not 3, which is what `abort()` returns on Windows). run.bat /
+  run.sh set `MONITORAPP_LAUNCHER=1` and start it again on 75 (after installing a changed
+  requirements.txt). Both can be replaced while they run, so: run.bat keeps everything
+  after Python on one line and leaves it with `goto start` (cmd.exe reads a .bat by byte
+  offset but looks labels up again); run.sh is all functions, called on its last line
+  with `exit`. Started any other way, the app starts `python main.py <same args>
+  --after-update` itself, detached, with the data folder made absolute (a relative
+  `--data-dir` or `MONITORAPP_DATA` would otherwise point elsewhere from the app folder).
+  `--after-update` waits up to 20 s for the data folder's lock instead of handing over to
+  the running copy. `data/updates/restart.json` (`{window, port}`, valid 10 minutes)
+  lets the next copy take the same port and leave a browser app window that is still
+  open alone (it reconnects); after pywebview, or with no window, a new one opens.
+* **After the restart**, once the server is up, `Updater.after_start()` marks
+  `pending.json` `done`, sets `last_result` (`{ok, from, to, message}`, shown once by the UI
+  and cleared with `POST /api/update/dismiss-result`) and deletes older backups (the
+  newest is kept) and leftover downloads. The page notices the new `version` in the
+  bootstrap and reloads, so the new JS and CSS load.
+* **Crash guard** (`main.py`, standard library only, never imports `monitorapp` to decide):
+  if the new version raises (or exits with an error) before its server is up while
+  `pending.json` says `installed` and the version on disk (parsed with `ast`) is that
+  version, `pending.json` becomes `restoring`, the backup is put back (the version file
+  last), then `rolled_back` with "Version X didn't start, so MonitorApp went back to Y."
+  and the old version starts again (exit code 75, or a detached start). It never loops:
+  `rolled_back` is never rolled back again. A `pending.json` still `installing` or
+  `restoring` at start (power cut mid-install, or a file held open by antivirus during
+  the restore) is undone before anything is imported, at every start until it is
+  complete; `after_start()` never marks it `done`.
+
 ### Data files
 
 `read_json` accepts a UTF-8 BOM (Notepad, PowerShell). A file that isn't JSON is moved
@@ -237,7 +311,7 @@ isn't `same-origin`. Responses are ASCII JSON (`\u` escapes). Errors are
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | GET | `/api/ping` | (no header needed) | `{app, version}` |
-| GET | `/api/bootstrap` | | `{app, version, meta, settings, discord_health, tasks, proxy_lists, alerts (newest first, 100), logs (oldest first, 400), remote: RemoteStatus, client: {remote: bool, device: {id, name} \| null}}` |
+| GET | `/api/bootstrap` | | `{app, version, meta, settings, discord_health, tasks, proxy_lists, alerts (newest first, 100), logs (oldest first, 400), remote: RemoteStatus, update: UpdateStatus, client: {remote: bool, device: {id, name} \| null}}` |
 | GET | `/api/meta` | | `{monitor_types: [TypeMeta], http_backends: {curl_cffi: bool, urllib: true}, impersonate_choices, in_venv: bool, install_curl_cffi}` |
 | GET/PUT | `/api/settings` | partial Settings | Settings |
 | GET | `/api/tasks` | | `[TaskView]` |
@@ -259,6 +333,11 @@ isn't `same-origin`. Responses are ASCII JSON (`\u` escapes). Errors are
 | POST/DELETE | `/api/remote/pairing` | | POST: `{code, expires_at, urls: ["http://<addr>:<port>/pair?code=..."]}` / DELETE: `{ok}` (PC only) |
 | DELETE | `/api/remote/devices/{id}` | | `{ok}`; a phone may only remove itself (and its cookie is cleared) |
 | POST | `/api/pair` | `{code, name?}` (phone listener only; no cookie needed) | `{ok, device: {id, name}}` + `Set-Cookie`, or 403 `{"error": "Wrong or expired code"}` |
+| GET | `/api/update` | | UpdateStatus |
+| POST | `/api/update/check` | | UpdateStatus after asking GitHub (at most once a minute) |
+| POST | `/api/update/install` | `{version}`: must be the available latest | 202 UpdateStatus; the install runs in the background (PC only) |
+| POST/DELETE | `/api/update/skip` | POST: `{version}` | UpdateStatus |
+| POST | `/api/update/dismiss-result` | | UpdateStatus without `last_result` |
 
 A task's `name` that is still its automatic name (`Shopify · kith.com`) follows a
 changed store/URL on PUT, even when the client sends the old name back; a custom name is
@@ -298,7 +377,8 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
  "request_timeout_s": 20, "resume_on_launch": true, "theme": "system|dark|light", "sound": false,
  "desktop_notifications": false,
  "remote_access": false,             // phone access on/off (PC only)
- "remote_port": 8676}                // 1024-65535, not the dashboard's port (PC only)
+ "remote_port": 8676,                // 1024-65535, not the dashboard's port (PC only)
+ "update_check": true}               // check GitHub for a new release at start and once a day
 
 // RemoteStatus (phone access)
 {"enabled": true, "listening": true, "port": 8676,
@@ -307,6 +387,19 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
  "devices": [{"id": "d_...", "name": "Pixel 7", "created_at": ..., "last_seen": ..., "last_ip": "192.168.1.30",
               "current": false}],    // true for the phone that is asking
  "pairing": {"active": false, "expires_at": 1765350600000 | null}}
+
+// UpdateStatus (a phone always gets can_install false, "Install updates on the PC.")
+{"current": "1.1.0", "auto_check": true, "checking": false,
+ "last_checked": "2026-12-11T10:00:00Z" | null, "check_error": "plain message" | null,
+ "latest": {"version": "1.2.0", "name": "MonitorApp 1.2.0", "notes": "markdown (untrusted)",
+            "url": "https://github.com/rossalv/MonitorApp/releases/tag/v1.2.0", "published_at": "..." | null} | null,
+ "available": true,                  // latest > current
+ "skipped": "1.2.0" | null,
+ "install": {"state": "idle|downloading|verifying|installing|restarting|failed",
+             "progress": 0.42 | null,      // download fraction; null when GitHub sends no size
+             "error": "Update failed: ... Nothing was changed." | null},
+ "can_install": true, "cannot_install_reason": null | "You're running from a git clone. Run git pull to update.",
+ "last_result": {"ok": true, "from": "1.1.0", "to": "1.2.0", "message": "Updated to 1.2.0"} | null}
 
 // ProxyListView
 {"id": "p_...", "name": "Resi US", "proxies": ["host:port:user:pass", ...], "count": 25, "used_by": 3, "created_at": ...}
@@ -345,3 +438,4 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
 | `proxies` | `[ProxyListView]` |
 | `discord_health` | DiscordHealth, whenever it changes |
 | `remote` | RemoteStatus, when phone access is turned on/off or fails, a device is paired or removed, or pairing starts/ends (each phone's stream marks its own device `current`) |
+| `update` | UpdateStatus, whenever it changes (a check starts or ends, download progress, install state, skip, result) |

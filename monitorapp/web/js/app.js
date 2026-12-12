@@ -16,6 +16,7 @@ import { createLogsView } from './views/logs.js';
 import { createSettingsView } from './views/settings.js';
 import { openTaskEditor } from './views/task-editor.js';
 import { createPairScreen } from './views/pair.js';
+import { initUpdates, updateRestarting } from './updates.js';
 
 const views = new Map();
 const scrollPositions = new Map();
@@ -257,6 +258,7 @@ function buildShell() {
   main = h('main', { class: 'main', id: 'main' }, bootScreen('Connecting to MonitorApp…'));
   document.getElementById('app').replaceChildren(sidebar.el, main);
 
+  initUpdates(); // first: after an update, the new version's page loads before anything else
   store.on('reset', () => {
     main.querySelector('.boot-screen')?.remove();
     route();
@@ -264,7 +266,8 @@ function buildShell() {
   store.on('alerts', onAlerts);
   store.on('settings', () => applyTheme(store.settings.theme || 'system')); // e.g. changed in another window
   store.on('connection', () => {
-    if (store.connection === 'reconnecting' && store.ready) {
+    // While MonitorApp restarts into a new version, updates.js says so instead.
+    if (store.connection === 'reconnecting' && store.ready && !updateRestarting()) {
       toast('Lost the connection to MonitorApp. Reconnecting…', { type: 'warning', key: 'connection', timeout: 4000 });
     }
   });
