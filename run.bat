@@ -2,9 +2,11 @@
 setlocal
 cd /d "%~dp0"
 title MonitorApp
-rem Tells MonitorApp that this file starts it again when it exits with code 75 (after an update).
-set "MONITORAPP_LAUNCHER=1"
 
+rem This window is only for setting up (first run, changed packages) and for problems.
+rem MonitorApp itself runs without a console window, see the end of this file.
+rem Keep the start label: the run.bat of version 1.2.0 and older, still running while an
+rem update installs this file, comes back in here with goto start.
 :start
 rem Use the Python launcher if present, otherwise python on PATH.
 where py >nul 2>nul && (set "PY=py -3") || (set "PY=python")
@@ -56,6 +58,22 @@ if errorlevel 1 (
     )
 )
 
+rem No console window: pythonw.exe is Python without one. This file ends right after
+rem starting it, so MonitorApp restarts itself after an update (by running this file
+rem again, for a changed requirements.txt) and must not expect it from here: the variable
+rem is cleared because an older run.bat that came in through the start label has set it.
+rem What would be printed in the console goes to data\logs\console.log.
+rem To get the console back: set MONITORAPP_CONSOLE=1 before running this file.
+if defined MONITORAPP_CONSOLE goto console
+if not exist ".venv\Scripts\pythonw.exe" goto console
+set "MONITORAPP_LAUNCHER="
+start "" ".venv\Scripts\pythonw.exe" main.py %*
+goto :eof
+
+:console
+rem With a console window this file stays open and starts MonitorApp again when it exits
+rem with code 75 (after an update); the variable tells MonitorApp so.
+set "MONITORAPP_LAUNCHER=1"
 rem An in-app update can replace this file while it runs, and cmd.exe reads a .bat file
 rem one line at a time from a byte offset: after Python exits it would read the next line
 rem of the NEW file at the old offset, which can be the middle of a line. So everything

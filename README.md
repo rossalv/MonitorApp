@@ -45,11 +45,17 @@ More store types can be added as a single Python file: see [Adding a store type]
    You can change it later in Settings.
 5. Click **New task**, choose a store, fill in the URL and press **Add task**. It starts right away.
 
-Keep the black console window open while monitoring: closing it stops the monitors (what they
-have seen is saved first, and alerts still waiting for Discord are sent on the next start).
-One copy of MonitorApp runs per `data/` folder: running `run.bat` again while it runs just opens
-its window again. You can also browse to the address shown in the console (normally
-<http://127.0.0.1:8686>).
+MonitorApp runs in the background, without a console window: `run.bat` shows one only while
+it sets things up or when something goes wrong, and it closes by itself. Closing the
+MonitorApp window does not stop the monitors. To stop them, use **Settings → Quit MonitorApp**
+(what they have seen is saved first, and alerts still waiting for Discord are sent on the
+next start). One copy of MonitorApp runs per `data/` folder: running `run.bat` again while it
+runs just opens its window again. You can also browse to <http://127.0.0.1:8686>.
+
+What the console used to show is in `data\logs\console.log`, and the full log is in
+`data\logs\monitorapp.log` (and on the Logs page). If MonitorApp can't start, a message box
+says so. Want the console back? In a Command Prompt in this folder, run
+`set MONITORAPP_CONSOLE=1` and then `run.bat`.
 
 **macOS / Linux:** `./run.sh` does the same.
 **Manual:** `py -m pip install -r requirements.txt` then `py main.py`.
@@ -135,7 +141,7 @@ goes back to the old one by itself.
 Everything lives in the `data/` folder next to `main.py`: `settings.json` (includes your
 webhook), `tasks.json`, `proxies.json`, `alerts.json`, `state/` (what each task has
 seen), `devices.json` (paired phones; it never holds anything a phone could sign in with),
-`logs/monitorapp.log` and `updates/` (the files the last update replaced). To make a task
+`logs/monitorapp.log`, `logs/console.log` (Windows: what the console would show) and `updates/` (the files the last update replaced). To make a task
 forget what it has seen and record the store again from scratch (without alerts), open it
 and press **Reset what this task has seen**.
 The PC's own dashboard only listens on `127.0.0.1`. Other devices on your network can't reach
