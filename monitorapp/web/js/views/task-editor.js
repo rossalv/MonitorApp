@@ -4,7 +4,7 @@
 import { api } from '../api.js';
 import { store } from '../store.js';
 import { h, openModal, focusInside, iconButton, replaceContent, switchControl, toast, typeBadge, withBusy, uid } from '../ui.js';
-import { fieldShell, inputWithAffix, renderField } from '../forms.js';
+import { fieldShell, inputWithAffix, linkDisabledFields, renderField } from '../forms.js';
 import { countLines, fmtDuration, msToSeconds, plural, safeColor } from '../format.js';
 import { icon } from '../icons.js';
 import { openProxyEditor } from './proxy-dialogs.js';
@@ -62,6 +62,7 @@ function showForm(modal, type, task, { fromPicker = false } = {}) {
 
   const config = task?.config || {};
   const controls = type.fields.map((field) => renderField(field, config[field.key], { editing, onInput: refreshSubmitLabel }));
+  linkDisabledFields(controls);
   const main = controls.filter((c) => !c.field.advanced);
   const advanced = controls.filter((c) => c.field.advanced);
 

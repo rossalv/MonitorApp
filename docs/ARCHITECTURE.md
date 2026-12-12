@@ -357,8 +357,10 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
  "order": 10, "default_delay_ms": 30000, "min_delay_ms": 1000, "supports_proxies": true,
  "fields": [{"key": "url", "label": "Store URL", "kind": "url", "required": true, "multi": true,
              "placeholder": "...", "help": "...", "default": null, "advanced": false,
-             "options": [{"value": "x", "label": "X"}], "min": 1, "max": 10}]}
+             "options": [{"value": "x", "label": "X"}], "min": 1, "max": 10,
+             "disabled_by": "new_only"}]}
 // Field.kind: text | url | textarea | number | toggle | select | keywords | password
+// Field.disabled_by (optional): key of a toggle that greys this field out while it is on
 
 // TaskView
 {"id": "t_ab12cd34ef", "type": "shopify", "type_name": "Shopify", "color": "#95BF47", "icon": "bag",

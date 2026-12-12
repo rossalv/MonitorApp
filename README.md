@@ -14,7 +14,7 @@ list, but for monitors. Dark and light mode included.
 
 | Store | What it watches | Alerts |
 |---|---|---|
-| **Shopify** | Any Shopify store (`/products.json`): paste one store per line to add several tasks at once | New products, new sizes/variants, restocks, price changes, sold out, the store opening (password page removed), with one-click add-to-cart links per size |
+| **Shopify** | Any Shopify store (`/products.json`): paste one store per line to add several tasks at once. Tick **New products only** to check just the newest 250 products (one request per check) | New products, new sizes/variants, restocks, price changes, sold out, the store opening (password page removed), with one-click add-to-cart links per size |
 | **Rockstar Store** | store.rockstargames.com (collections, product pages and the sitemap) | New products, new variants, new product pages, restocks, low stock (once per dip, no repeat pings), price changes, sold out; one alert per product with every size that changed, and a store-wide sale as one message |
 | **Website** | Any web page | Text appears (e.g. "Add to cart"), text disappears, or the page changes; password, queue and bot-check pages are skipped, not read as the page |
 
@@ -92,6 +92,11 @@ is on.
 
 ## Tips
 
+- **Only care about new drops?** Tick **New products only (faster)** on a Shopify task. Each
+  check then reads only the newest 250 products (one request) instead of every page of the
+  store, so it's quicker and gets rate limited less, but it won't alert on restocks, new
+  sizes, price changes or sell-outs. A product that turns up among the newest 250 for the
+  first time is alerted, even an older one that moved up because a newer product was removed.
 - **Check interval**: without proxies, keep Shopify tasks at 30-60 s per store; Shopify
   rate-limits by IP. With a proxy list you can go much faster, because each request uses
   the next proxy.

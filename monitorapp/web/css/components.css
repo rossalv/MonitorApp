@@ -437,6 +437,9 @@ kbd {
 .toggle-tile:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); background: var(--accent-softer); }
 .toggle-tile.has-help { align-items: flex-start; padding: 11px 12px; }
 .toggle-tile.has-help .switch { margin-top: 1px; }
+/* A field that doesn't apply right now (its `disabled_by` toggle is on). */
+.field.is-disabled, .toggle-tile.is-disabled { opacity: .5; }
+.toggle-tile.is-disabled, .toggle-tile.is-disabled:hover, .toggle-tile.is-disabled:has(input:checked) { cursor: not-allowed; border-color: var(--border); background: var(--input-bg); }
 .toggle-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .toggle-label { font-size: 13px; font-weight: 550; }
 .toggle-help { color: var(--muted); font-size: 12.5px; line-height: 1.45; }

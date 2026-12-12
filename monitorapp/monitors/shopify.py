@@ -1,6 +1,9 @@
 """Shopify stores: watches the public ``/products.json`` feed for new products,
 new sizes, restocks, price changes and sell-outs.
 
+The feed lists the most recently published products first, so "New products only"
+reads just page 1 on every check: one request instead of one per 250 products.
+
 Every Shopify store publishes its catalogue at ``/products.json`` (250 products per
 page, whatever ``limit`` you ask for). Variants carry an ``available`` flag and a
 price, so changes are found by comparing each check with a saved snapshot. There
@@ -117,11 +120,15 @@ class ShopifyMonitor(BaseMonitor):
               help="Leave empty to watch every product. Separate terms with commas: +word (or just word) "
                    "must appear, -word must not, a|b means either, a+b means both. Matches the title, brand, "
                    "type and tags, also inside longer words (boost finds Ultraboost)."),
+        Field("new_only", "New products only (faster)", kind="toggle", default=False,
+              help="Checks only the newest 250 products instead of every product in the store: one request "
+                   "per check, so it's quicker and less likely to be rate limited. Only new products are "
+                   "alerted: no restocks, new sizes, price changes or sold-out alerts."),
         Field("alert_new", "New products", kind="toggle", default=True),
-        Field("alert_variant", "New sizes/variants", kind="toggle", default=True),
-        Field("alert_restock", "Restocks", kind="toggle", default=True),
-        Field("alert_price", "Price changes", kind="toggle", default=False),
-        Field("alert_soldout", "Sold out", kind="toggle", default=False),
+        Field("alert_variant", "New sizes/variants", kind="toggle", default=True, disabled_by="new_only"),
+        Field("alert_restock", "Restocks", kind="toggle", default=True, disabled_by="new_only"),
+        Field("alert_price", "Price changes", kind="toggle", default=False, disabled_by="new_only"),
+        Field("alert_soldout", "Sold out", kind="toggle", default=False, disabled_by="new_only"),
         Field("endpoint", "Product feed", default=DEFAULT_ENDPOINT, placeholder=DEFAULT_ENDPOINT, advanced=True,
               help="Watch a single collection instead of the whole store, "
                    "e.g. /collections/new-arrivals/products.json"),
@@ -133,12 +140,12 @@ class ShopifyMonitor(BaseMonitor):
         Field("max_alerts", "Max alerts per check", kind="number", default=25, min=1, max=100, advanced=True,
               help="Stops a big restock from flooding your channel. Anything over the limit is noted in the log."),
         Field("full_scan_every", "Full scan every N checks", kind="number", default=1, min=1, max=50,
-              advanced=True,
+              advanced=True, disabled_by="new_only",
               help="1 loads every page on every check. Higher numbers load only the first page "
                    "(250 products) in between, which is faster and less likely to be rate limited; "
                    "the rest of the store is checked on the full scans."),
         Field("page_delay_ms", "Pause between pages (ms)", kind="number", default=1000, min=0, max=10_000,
-              advanced=True,
+              advanced=True, disabled_by="new_only",
               help="Big stores have several pages of products. Pausing between them avoids rate limits."),
         Field("cache_buster", "Bypass the store's cache", kind="toggle", default=False, advanced=True,
               help="Asks for fresh data on every request. Can catch changes a little sooner, "
@@ -171,6 +178,8 @@ class ShopifyMonitor(BaseMonitor):
         self.base = self.opts["url"]
         self.host = host_of(self.base)
         self.keywords = KeywordFilter.parse(self.opts["keywords"])
+        self.new_only = bool(self.opts["new_only"])
+        self._page_one_count = 0      # products on page 1 at the last check (new-products-only status)
         # The ping is for keyword hits; with no + keywords there is nothing to hit.
         self.ping = (self.opts["ping"] or "").strip() if self.keywords.positive else ""
         self._meta_looked_up = False
@@ -186,6 +195,9 @@ class ShopifyMonitor(BaseMonitor):
         return self.state.get("name") or self.host
 
     def setup(self) -> None:
+        if self.new_only:
+            self.log("New products only: checking the newest 250 products each time. Restocks, new sizes, "
+                     "price changes and sold-out alerts are off for this task.")
         if (self.opts["ping"] or "").strip() and not self.keywords.positive:
             self.log("The keyword ping is only sent for products matching a + keyword, and this task "
                      "has none. Add keywords, or set a ping for every alert in Settings.", "warning")
@@ -194,7 +206,8 @@ class ShopifyMonitor(BaseMonitor):
         if ("name" not in self.state or "currency" not in self.state) and not self._meta_looked_up:
             self._read_store_meta()
 
-        full_scan = not self.state.get("seeded") or self._quick_checks_left <= 0
+        # New products only: page 1 every time, the first check included.
+        full_scan = not self.new_only and (not self.state.get("seeded") or self._quick_checks_left <= 0)
         try:
             products, complete = self._fetch_products(full_scan)
         except _StoreLocked:
@@ -272,8 +285,12 @@ class ShopifyMonitor(BaseMonitor):
             if first_scan:  # big stores take minutes: show that it is working, not stuck
                 if page == 1 and not self._first_scan_logged:
                     self._first_scan_logged = True
-                    self.log("First scan: recording every product, so later checks only alert on changes. "
-                             "Big stores take a few minutes.")
+                    if self.new_only:
+                        self.log("First scan: recording the newest products, so later checks only alert on "
+                                 "products that weren't there.")
+                    else:
+                        self.log("First scan: recording every product, so later checks only alert on changes. "
+                                 "Big stores take a few minutes.")
                 self._scan_page, self._scan_count = page, len(products)
                 self.ctx.set_status(self._first_scan_status())
             try:
@@ -284,6 +301,8 @@ class ShopifyMonitor(BaseMonitor):
             for product in batch:
                 if isinstance(product, dict) and product.get("id") is not None:
                     products[str(product["id"])] = product
+            if page == 1:
+                self._page_one_count = len(products)
             if len(batch) < PAGE_SIZE:
                 return products, True
         if full_scan and not self._page_cap_warned:
@@ -401,7 +420,9 @@ class ShopifyMonitor(BaseMonitor):
         self.state["products"] = {pid: _snapshot(p, now) for pid, p in products.items()}
         self.state["seeded"] = True
         self.ctx.save_state()
-        if products:
+        if products and self.new_only:
+            self.log(f"Recorded the newest {_plural(len(products), 'product')} — watching for new ones")
+        elif products:
             self.log(f"Seeded {_plural(len(products), 'product')} — watching for changes")
         else:
             self.log(f"{self.store_name} has no products listed yet — anything that appears will be alerted")
@@ -414,7 +435,7 @@ class ShopifyMonitor(BaseMonitor):
         alerts: list[Alert] = []
         for pid, product in products.items():
             changes = [(kind, details) for kind, details in _changes(known.get(pid), product)
-                       if self.opts[ALERT_TOGGLES[kind]]]
+                       if self.opts[ALERT_TOGGLES[kind]] and (kind == "new" or not self.new_only)]
             if changes and self.keywords.matches(*_haystack(product)):
                 alerts.extend(self._build_alert(kind, product, details) for kind, details in changes)
             known[pid] = _snapshot(product, now)
@@ -425,6 +446,12 @@ class ShopifyMonitor(BaseMonitor):
                 missing_since = known[pid].setdefault("missing_since", now)
                 if now - missing_since > FORGET_MISSING_AFTER_MS:
                     del known[pid]
+        elif self.new_only:
+            # Products that slid off page 1 are kept for a while (so one pushed back up by a
+            # removal isn't new again right away), then forgotten so the saved list stays small.
+            for pid in [pid for pid, snap in known.items()
+                        if now - snap.get("last_seen_ms", now) > FORGET_MISSING_AFTER_MS]:
+                del known[pid]
         return alerts
 
     def _send(self, alerts: list[Alert]) -> None:
@@ -437,6 +464,10 @@ class ShopifyMonitor(BaseMonitor):
                      f"{skipped}. Raise “Max alerts per check” to see more.", "warning")
 
     def _show_status(self) -> None:
+        if self.new_only:
+            self.ctx.set_status(f"Watching {self.store_name} for new products · newest "
+                                f"{self._page_one_count:,} checked each time")
+            return
         listed = sum(1 for snap in self.state.get("products", {}).values() if "missing_since" not in snap)
         self.ctx.set_status(f"Watching {_plural(listed, 'product')} on {self.store_name}")
 
