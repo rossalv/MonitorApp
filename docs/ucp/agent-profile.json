@@ -1,0 +1,13 @@
+{
+  "ucp": {
+    "version": "2026-04-08"
+  },
+  "capabilities": [
+    {
+      "name": "dev.ucp.shopping.catalog",
+      "version": "2026-04-08",
+      "spec": "https://ucp.dev/specification/catalog",
+      "schema": "https://ucp.dev/schemas/shopping/catalog.json"
+    }
+  ]
+}
