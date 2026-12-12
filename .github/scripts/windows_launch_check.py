@@ -92,10 +92,24 @@ def processes(name: str) -> list[dict]:
             (found if isinstance(found, list) else [found])]
 
 
-def app_process(app: Path, exe: str = "pythonw.exe") -> dict | None:
-    want = str(app / ".venv").lower()
-    found = [p for p in processes(exe) if want in p["cmd"].lower() and "main.py" in p["cmd"]]
-    return found[0] if found else None
+def app_process(data: Path) -> dict | None:
+    """The process that runs the app on this data folder (its pid is in instance.json; a
+    venv's pythonw.exe is a small launcher that runs the real one as its child)."""
+    try:
+        pid = json.loads((data / "instance.json").read_text("utf-8"))["pid"]
+    except (OSError, ValueError, KeyError):
+        return None
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                          f"Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\" | "
+                          "Select-Object Name,ProcessId,CommandLine | ConvertTo-Json -Compress"],
+                         capture_output=True, text=True).stdout.strip()
+    return json.loads(out) if out else None
+
+
+def show_processes() -> None:
+    for name in ("pythonw.exe", "python.exe", "cmd.exe", "conhost.exe"):
+        for p in processes(name):
+            print(f"    {name} {p['pid']}: {p['cmd']}")
 
 
 def has_console(pid: int) -> bool:
@@ -158,12 +172,13 @@ def main() -> int:
     check((app / ".venv" / "Scripts" / "pythonw.exe").is_file(), ".venv has pythonw.exe")
     up = wait(lambda: ping(8701), 60)
     check(bool(up), f"the app answers on its port ({up})")
-    proc = app_process(app)
-    check(proc is not None, f"it runs as pythonw.exe ({proc})")
-    check(app_process(app, "python.exe") is None, "no python.exe (console Python) is running it")
+    print("  processes:")
+    show_processes()
+    proc = app_process(data)
+    check(bool(proc) and proc["Name"].lower() == "pythonw.exe", f"it runs as pythonw.exe ({proc})")
+    started.append(8701)
     if proc:
-        started.append(8701)
-        check(not has_console(proc["pid"]), "pythonw.exe has no console")
+        check(not has_console(proc["ProcessId"]), "pythonw.exe has no console")
     log = wait(lambda: "Running without a console window" in console_log(data) and console_log(data), 10) or \
         console_log(data)
     print("  console.log:\n    " + "\n    ".join(str(log).strip().splitlines()))
@@ -195,11 +210,17 @@ def main() -> int:
     data3 = WORK / "data bad"
     bad = subprocess.Popen([str(app / ".venv" / "Scripts" / "pythonw.exe"), "main.py", "--port", "not-a-number",
                             "--data-dir", str(data3)], cwd=app)
-    titles = wait(lambda: windows_of(bad.pid) if "MonitorApp" in windows_of(bad.pid) else None, 20)
+
+    def box() -> list[str] | None:
+        pids = [p["pid"] for p in processes("pythonw.exe") if "not-a-number" in p["cmd"]]
+        titles = [t for pid in pids for t in windows_of(pid)]
+        return titles if "MonitorApp" in titles else None
+
+    titles = wait(box, 20)
     check(bool(titles), f"a window titled MonitorApp shows ({titles})")
     check(bad.poll() is None, "the app waits for it to be closed")
     check("invalid int value" in console_log(data3), "the reason is in console.log")
-    bad.kill()
+    subprocess.run(["taskkill", "/T", "/F", "/PID", str(bad.pid)], capture_output=True)
 
     print("\n4. The update from 1.2.0: its run.bat comes back into the new one", flush=True)
     old_app = copy_app(WORK / "Old MonitorApp")
@@ -222,17 +243,21 @@ def main() -> int:
     check(rc == 0, f"then it ended by itself (exit code {rc})")
     up = wait(lambda: ping(8704), 60)
     check(bool(up), "the new version answers")
-    proc = app_process(old_app)
-    check(proc is not None and not has_console(proc["pid"]), f"as pythonw.exe without a console ({proc})")
-    if up:
-        started.append(8704)
+    started.append(8704)
+    proc = wait(lambda: app_process(data4), 10)
+    check(bool(proc) and proc["Name"].lower() == "pythonw.exe" and not has_console(proc["ProcessId"]),
+          f"as pythonw.exe without a console ({proc})")
 
     print("\n5. Quit", flush=True)
     for port in started:
         quit_app(port)
     gone = wait(lambda: not [p for p in processes("pythonw.exe") if "main.py" in p["cmd"]], 30)
+    if not gone:
+        show_processes()
     check(bool(gone), "every copy has quit")
-    check("Bye!" in console_log(data), "and said so in console.log")
+    for d in (data, data2, data4):
+        tail = console_log(d).strip().splitlines()[-3:]
+        check(bool(tail) and tail[-1].strip() == "Bye!", f"{d.name}: console.log ends with Bye! ({tail})")
 
     print(f"\n{'All checks passed.' if not failures else str(len(failures)) + ' check(s) failed:'}")
     for f in failures:
