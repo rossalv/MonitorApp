@@ -26,10 +26,64 @@ export function setProps(el, props) {
     if (key === 'class') el.className = classNames(value);
     else if (key === 'style') setStyle(el, value);
     else if (key === 'dataset') Object.assign(el.dataset, value);
+    else if (key === 'href' && el.tagName === 'A') setHref(el, value);
     else if (key.startsWith('on') && typeof value === 'function') el.addEventListener(key.slice(2), value);
     else if (PROPS.has(key)) el[key] = value;
     else if (value !== false) el.setAttribute(key, value === true ? '' : String(value));
   }
+}
+
+// --- links -------------------------------------------------------------------------------
+// A real href makes the browser show its URL in a bubble at the bottom left of the window
+// whenever the pointer is over the link, which looks out of place in the app window. So a
+// link keeps its address in data-href instead, and initLinks() follows it on click, middle
+// click and Enter. h('a', { href }) does this by itself.
+
+/** Point a link at `url` (an in-app '#/route' or an http(s) page, which opens in a new window). */
+export function setHref(el, url) {
+  el.removeAttribute('href');
+  el.dataset.href = url;
+  el.setAttribute('role', 'link');
+  if (!el.hasAttribute('tabindex')) el.tabIndex = 0;
+}
+
+function followLink(url) {
+  if (url.startsWith('#')) location.hash = url;
+  else window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function linkFor(event) {
+  if (event.defaultPrevented) return null;
+  const link = event.target.closest?.('a[data-href]');
+  return link && link.dataset.href ? link : null;
+}
+
+function initLinks() {
+  document.addEventListener('click', (event) => {
+    if (event.button !== 0) return;
+    const link = linkFor(event);
+    if (!link) return;
+    event.preventDefault();
+    const url = link.dataset.href;
+    // Ctrl/Cmd/Shift+click on an in-app link opens it in a new window, as a real link would.
+    if (url.startsWith('#') && (event.ctrlKey || event.metaKey || event.shiftKey)) window.open(`/${url}`, '_blank');
+    else followLink(url);
+  });
+  document.addEventListener('auxclick', (event) => {
+    if (event.button !== 1) return;
+    const link = linkFor(event);
+    if (!link) return;
+    event.preventDefault();
+    const url = link.dataset.href;
+    window.open(url.startsWith('#') ? `/${url}` : url, '_blank', url.startsWith('#') ? '' : 'noopener,noreferrer');
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.repeat) return;
+    const link = linkFor(event);
+    if (!link || link !== event.target) return;
+    event.preventDefault();
+    link.click();
+  });
 }
 
 function setStyle(el, style) {
@@ -374,7 +428,7 @@ export function hasOpenModal() {
   return layers.some((layer) => layer.kind === 'modal');
 }
 
-const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], a[data-href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 function focusables(root) {
   return [...root.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement);
@@ -639,6 +693,7 @@ function initTooltips() {
 /** Call once at startup. */
 export function initUi() {
   initTooltips();
+  initLinks();
   document.addEventListener('keydown', onLayerKeydown);
   setInterval(tickRelativeTimes, 1000);
 }
