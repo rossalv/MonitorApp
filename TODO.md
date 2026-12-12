@@ -39,25 +39,26 @@ A button on each task that posts a sample alert from that task to Discord, so I 
 preview exactly what its messages look like (and check its webhook) without waiting
 for a real restock.
 
-### [ ] Update button (install the newest GitHub release)
+### [x] Update button (done in v1.1.0: Settings → Updates)
 
 The app checks GitHub for a newer release, shows "Update available" with what changed,
 and one click downloads and installs it, then restarts. My tasks, settings, webhook and
 everything else in `data/` are never touched.
 
-Notes for when we build it:
+How it ended up (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#updates)):
 
-- Needs proper releases: tag each version on GitHub (e.g. `v1.1.0`) with release notes,
-  and bump `__version__` in `monitorapp/__init__.py` to match. The app compares that
-  with GitHub's latest release (the repo is public, so no token is needed).
-- Check on start and once a day; a Settings switch to turn the check off.
-- Install: download the release zip, replace the app files, keep `data/` and `.venv`,
-  then restart. `run.bat` already reinstalls packages when `requirements.txt` changes.
-- Only download from github.com over HTTPS, and leave everything unchanged if the
-  download or unzip fails partway.
-- With the `.exe` (above), Windows won't let a running exe replace itself, so it needs a
-  small helper that swaps the file after the app quits.
-- If the folder is a `git clone`, a `git pull` does the same job.
+- Each version is a GitHub release tagged `v1.2.0` with release notes, and
+  `__version__` in `monitorapp/__init__.py` must match the tag (the app refuses a
+  release where it doesn't).
+- Checks on start and once a day; Settings → Updates has the switch and a "Check for
+  updates" button.
+- Downloads only from GitHub over HTTPS, checks the whole zip first, backs up every file
+  it replaces, and puts everything back if anything fails or the new version doesn't
+  start. `run.bat` / `run.sh` restart it and install a changed `requirements.txt`.
+- A `git clone` is told to use `git pull`.
+- Still to do: with the `.exe` (above), Windows won't let a running exe replace itself,
+  so it needs a small helper that swaps the file after the app quits. Until then the
+  .exe says "Updates for the .exe come later."
 
 ### [ ] Run in the background, no console window
 

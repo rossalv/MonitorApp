@@ -54,6 +54,7 @@ const dismissResult = () => send('post', '/api/update/dismiss-result').catch(() 
 const restart = { waiting: false, since: 0 };
 let loadedVersion = ''; // the version whose JS and CSS this page runs
 let restartToast = null;
+let resultToast = null;
 let shownResult = '';
 let waitingForView = false;
 
@@ -124,11 +125,14 @@ function showResult(result) {
     return;
   }
   shownResult = key;
+  // A keyed toast that is still up would only be refreshed, keeping its old text: close the
+  // last result first (a second update can finish while "Updated to ..." is still showing).
+  resultToast?.dismiss();
   if (result.ok) {
-    toast(`Updated to ${result.to || store.version}`, { type: 'success', key: 'update-result', timeout: 7000 });
+    resultToast = toast(`Updated to ${result.to || store.version}`, { type: 'success', key: 'update-result', timeout: 7000 });
   } else {
     const message = result.message || `The update to ${result.to || 'the new version'} didn’t work. Nothing was changed.`;
-    toast(message, { type: 'error', title: 'Update didn’t work', key: 'update-result', timeout: 15_000 });
+    resultToast = toast(message, { type: 'error', title: 'Update didn’t work', key: 'update-result', timeout: 15_000 });
   }
   dismissResult();
 }

@@ -111,12 +111,19 @@ is on.
 
 ## Updating
 
-MonitorApp checks GitHub for a new release when it starts and once a day (turn this off in
-Settings → Updates). When one is out, **Update available** shows up next to the version:
-read what's new and press **Update and restart**. Your tasks stop for a few seconds and
-start again on the new version; settings, tasks, webhook and paired phones are kept. The
-files it replaced are kept in `data/updates/` and, if the new version doesn't start,
-MonitorApp goes back to the old one by itself. Running from a git clone? Use `git pull`.
+From version 1.1.0 on, MonitorApp updates itself in one click. It checks GitHub for a new
+release when it starts and once a day (turn this off, or check right away, in Settings →
+Updates). When one is out, **Update available** shows up next to the version: read what's
+new and press **Update and restart**. Your tasks stop for a few seconds and start again on
+the new version; settings, tasks, webhook and paired phones are kept. The files it
+replaced are kept in `data/updates/` and, if the new version doesn't start, MonitorApp
+goes back to the old one by itself.
+
+- **Running from a git clone?** Use `git pull` instead (Settings → Updates says so too).
+- **Coming from 1.0.0?** 1.0.0 has no update button, so this one move is by hand:
+  download the latest release, unzip it into a new folder, copy the `data` folder from
+  your old MonitorApp folder into it (that keeps your tasks, settings and webhook), and
+  start it with `run.bat` (`run.sh` on macOS / Linux). Updates after that are one click.
 
 ## Your data
 
