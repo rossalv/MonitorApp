@@ -199,6 +199,9 @@ def no_real_github(monkeypatch):
     monkeypatch.setattr(upd, "API_BASE", f"http://127.0.0.1:{closed_port()}")
     monkeypatch.setattr(upd, "SCHEME", "http")
     monkeypatch.setattr(upd, "ALLOWED_HOSTS", {"127.0.0.1"})
+    # The tests model an installed 1.1.0 and a 1.2.0 release, whatever version this
+    # checkout really is (otherwise releasing 1.2.0 itself would mean "no update" here).
+    monkeypatch.setattr(upd, "__version__", "1.1.0")
 
 
 @pytest.fixture
@@ -264,7 +267,7 @@ def test_a_check_finds_a_newer_release_and_caches_it(gh, app_dir):
     assert status["can_install"] is True and status["cannot_install_reason"] is None
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", status["last_checked"])
     path, headers = gh.hits[-1]
-    assert path == f"/repos/{REPO}/releases/latest" and headers["user-agent"] == f"MonitorApp/{__version__}"
+    assert path == f"/repos/{REPO}/releases/latest" and headers["user-agent"] == "MonitorApp/1.1.0"
     cache = json.loads((app_dir / "data" / "update.json").read_text())
     assert cache["etag"] == gh.etag and cache["latest"]["tag"] == "v1.2.0"
     # A new Updater (the next start) knows it without asking.
