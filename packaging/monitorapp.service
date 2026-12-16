@@ -1,0 +1,26 @@
+# MonitorApp as a systemd user service, for a Linux server without a screen.
+# Expects MonitorApp in ~/MonitorApp (from the release's "Source code (zip)").
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/monitorapp.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now monitorapp
+#   sudo loginctl enable-linger $USER    # keep it running with nobody logged in
+#
+# run.sh builds .venv the first time and starts MonitorApp again after an in-app update
+# (exit code 75), so updates need nothing from systemd. Stopping sends SIGTERM: MonitorApp
+# saves what the monitors have seen and quits, like Settings -> Quit.
+
+[Unit]
+Description=MonitorApp store monitors
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/MonitorApp
+ExecStart=/bin/sh %h/MonitorApp/run.sh --no-window
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

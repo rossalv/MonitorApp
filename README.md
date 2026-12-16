@@ -74,6 +74,7 @@ says so. Want the console back? In a Command Prompt in this folder, run
 **Manual:** `py -m pip install -r requirements.txt` then `py main.py`.
 
 Command-line options: `--port 8686`, `--data-dir PATH`, `--no-window` (server only),
+`--pair` and `--install-update [VERSION]` (for the copy already running, see *Linux and servers*),
 `--browser` (use a browser window even when pywebview is installed), `-v` (verbose).
 
 ## Use it from your phone
@@ -99,6 +100,12 @@ phone and sign in to both with the same account. Then pair the phone with the **
 address (choose it above the QR code). It works wherever the phone is, as long as Tailscale
 is on.
 
+**On a server without a screen** (for example an Ubuntu box in your tailnet): run MonitorApp
+with `--no-window`, and pair from a terminal on it with `python3 main.py --pair` (in the
+MonitorApp folder). It turns phone access on if needed and prints the code, its link and,
+if `qrencode` is installed, a QR code. Turn on **Tailscale only** in **Settings → Phone
+access** (or see the Linux section below) so only your tailnet can reach the phone port.
+
 **Stay safe**
 
 - Only use it on your home Wi-Fi or with Tailscale, never on public Wi-Fi (cafés, hotels,
@@ -108,6 +115,48 @@ is on.
   **Settings → Phone access → Paired phones** (a phone can also sign itself out in its own
   Settings).
 - Turning phone access on or off, pairing and quitting can only be done on the PC.
+- **Tailscale only** makes MonitorApp refuse every connection that doesn't come over
+  Tailscale, even from your own Wi-Fi.
+
+## Linux and servers
+
+MonitorApp runs on Linux (and macOS) from the Python files: install Python 3.10+ with venv
+(`sudo apt install python3 python3-venv unzip` on Ubuntu), download *Source code (zip)* from the
+[latest release](https://github.com/rossalv/MonitorApp/releases/latest), unzip it and run
+`sh run.sh`. Use the release zip rather than `git clone` if you want **Update and restart** to
+work: a git clone updates with `git pull` instead. The Windows extras (MonitorApp.exe, the
+hidden console window, the title bar colour) don't apply.
+
+**On a server with no screen:**
+
+1. Start it once by hand to set it up: `sh run.sh --no-window`. When it says it is running,
+   press Ctrl+C.
+2. Run it as a service, so it starts at boot and comes back after a crash or an update.
+   [`packaging/monitorapp.service`](packaging/monitorapp.service) is a ready systemd user
+   service; it expects MonitorApp in `~/MonitorApp`:
+   ```
+   mkdir -p ~/.config/systemd/user
+   cp packaging/monitorapp.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now monitorapp
+   sudo loginctl enable-linger $USER   # keep it running with nobody logged in
+   ```
+   Live output: `journalctl --user -u monitorapp -f`. Stop: `systemctl --user stop monitorapp`.
+3. If the server has a public address, turn on **Tailscale only** first. Phones can't change
+   it, so do it on the server:
+   ```
+   curl -s -X PUT http://127.0.0.1:8686/api/settings -H 'X-MonitorApp: 1' \
+     -H 'Origin: http://127.0.0.1:8686' -H 'Content-Type: application/json' \
+     -d '{"remote_tailscale_only": true}'
+   ```
+   (Or open the full dashboard from another computer through an SSH tunnel:
+   `ssh -L 8686:127.0.0.1:8686 you@server`, then http://127.0.0.1:8686 there.)
+4. Pair your phone: `python3 main.py --pair`, then open the link it prints on the phone.
+5. Updates: the phone shows when one is out; install it on the server with
+   `python3 main.py --install-update`. MonitorApp restarts itself and the service carries on.
+
+Open MonitorApp on the phone at `http://<server>:8676` (its Tailscale address or name). Don't
+put it behind `tailscale serve` (https): pages load there but changes can't be saved.
 
 ## Tips
 

@@ -110,7 +110,7 @@ GIT_CLONE = "You're running from a git clone. Run git pull to update."
 EXE_ASSET = "MonitorApp.exe"  # the release file the .exe updates from
 NO_EXE = "This release has no MonitorApp.exe yet. Try again in a few minutes."
 NO_APP_FILES = "MonitorApp can't find its own files to update. Download the new version from GitHub."
-ON_PHONE = "Install updates on the PC."
+ON_PHONE = "Install updates on the computer running MonitorApp."
 BUSY_STATES = ("downloading", "verifying", "installing", "restarting")
 
 OFFLINE = "Couldn't reach GitHub. Check your internet connection."

@@ -9,7 +9,7 @@ import { store } from './store.js';
 import { toast } from './ui.js';
 
 export const BUSY_STATES = ['downloading', 'verifying', 'installing', 'restarting'];
-const PHONE_REASON = 'Install updates on the PC.';
+const PHONE_REASON = 'Install updates on the computer running MonitorApp.';
 
 /** The update status as this window should show it (a phone never installs). */
 export function updateInfo() {

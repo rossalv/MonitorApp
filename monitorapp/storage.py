@@ -27,6 +27,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "desktop_notifications": False,
     "remote_access": False,         # phone access: a second listener on the network for paired phones
     "remote_port": 8676,            # its port (1024-65535, not the dashboard's own port)
+    "remote_tailscale_only": False, # phone access only from Tailscale addresses (100.64.0.0/10)
     "update_check": True,           # look for a new MonitorApp release on GitHub at start and once a day
 }
 
@@ -67,6 +68,7 @@ class Storage:
             merged.update({k: v for k, v in data.items() if k in DEFAULT_SETTINGS})
         # Hand-edited values must not stop phone access from starting (or start it by accident).
         merged["remote_access"] = merged["remote_access"] is True
+        merged["remote_tailscale_only"] = merged["remote_tailscale_only"] is True
         merged["remote_port"] = valid_port(merged["remote_port"]) or DEFAULT_SETTINGS["remote_port"]
         merged["update_check"] = merged["update_check"] is not False
         return merged
