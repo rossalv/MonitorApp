@@ -1,7 +1,7 @@
 {
   "name": "MonitorApp",
   "short_name": "MonitorApp",
-  "description": "Store monitors with Discord alerts, running on your PC.",
+  "description": "Store monitors with Discord alerts, running on your computer.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

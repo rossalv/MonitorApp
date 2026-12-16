@@ -369,10 +369,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--browser", action="store_true", help="use a browser window even if pywebview is installed")
     parser.add_argument("--after-update", action="store_true", help=argparse.SUPPRESS)  # see _start_again
     parser.add_argument("-v", "--verbose", action="store_true")
+    jobs = parser.add_mutually_exclusive_group()  # for the copy already running (control.py)
+    jobs.add_argument("--pair", action="store_true",
+                      help="pair a phone with the running copy: prints a code, its link and a QR code")
+    jobs.add_argument("--install-update", nargs="?", const="", default=None, metavar="VERSION",
+                      help="install the newest release (or VERSION) into the running copy, then restart it")
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
 
     data_dir = (args.data_dir or default_data_dir()).resolve()
+    if args.pair or args.install_update is not None:
+        return _control(args, data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     lock = _lock_after_update(data_dir) if args.after_update else _lock_data_dir(data_dir)
     if lock is None:
@@ -388,6 +395,20 @@ def main(argv: list[str] | None = None) -> int:
     if rc == RESTART_EXIT_CODE and os.environ.get("MONITORAPP_LAUNCHER") != "1":
         return _start_again(argv, data_dir)
     return rc
+
+
+def _control(args: argparse.Namespace, data_dir: Path) -> int:
+    """--pair / --install-update: a job for the copy already running on ``data_dir``."""
+    from . import control
+
+    try:
+        running = control.find_running(data_dir, _recorded_port)
+        if args.pair:
+            return control.pair(running, out=_console)
+        return control.install_update(running, args.install_update, out=_console)
+    except control.ControlError as exc:
+        _console(str(exc))
+        return 1
 
 
 def _run(args: argparse.Namespace, data_dir: Path) -> int:

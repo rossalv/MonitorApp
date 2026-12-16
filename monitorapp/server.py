@@ -222,15 +222,16 @@ class App:
             raise ApiError("Expected a JSON object")
         before = self.engine.get_settings()
         same = {"remote_access": lambda v: bool(v) == before["remote_access"],
-                "remote_port": lambda v: valid_port(v) == before["remote_port"]}
+                "remote_port": lambda v: valid_port(v) == before["remote_port"],
+                "remote_tailscale_only": lambda v: bool(v) == before["remote_tailscale_only"]}
         changes = [k for k, is_same in same.items() if k in body and not is_same(body[k])]
         if client.remote and changes:
             raise ApiError(PC_ONLY, 403)  # a phone can't turn phone access off (or move it) under itself
         if "remote_port" in changes and valid_port(body["remote_port"]) == self.remote.local_port:
             raise ApiError(f"Port {self.remote.local_port} is the dashboard's own port. Choose another port.")
         after = self.engine.update_settings(body)
-        if changes:
-            self.remote.apply()  # starts, stops or moves the phone listener right away
+        if changes:  # starts, stops or moves the phone listener right away
+            self.remote.apply(reconnect=after["remote_tailscale_only"] and "remote_tailscale_only" in changes)
         if "update_check" in body and after["update_check"] != before["update_check"]:
             self.updater.settings_changed()
         return after
@@ -580,6 +581,14 @@ class Server(ThreadingHTTPServer):
         self._conns_lock = threading.Lock()
         super().__init__(*args, **kwargs)
 
+    peer_allowed: Callable[[str], bool] | None = None  # the phone listener: RemoteAccess.peer_allowed
+
+    def verify_request(self, request: Any, client_address: Any) -> bool:
+        if self.peer_allowed is not None and not self.peer_allowed(str(client_address[0])):
+            log.debug("connection from %s refused: phone access is Tailscale only", client_address[0])
+            return False
+        return True
+
     def process_request(self, request: Any, client_address: Any) -> None:
         with self._conns_lock:
             self._conns.add(request)
@@ -636,7 +645,9 @@ def make_server(app: App, host: str = "127.0.0.1", port: int = 8686, tries: int 
         except OSError as exc:
             last = exc
             continue
-        if not remote:
+        if remote:
+            server.peer_allowed = app.remote.peer_allowed
+        else:
             app.remote.local_port = p  # phone access must use another port
         return server
     if tries == 1 and last is not None:

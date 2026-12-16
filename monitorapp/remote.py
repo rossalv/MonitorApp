@@ -44,7 +44,7 @@ MAX_PAIRING_FAILURES = 5  # per address
 MAX_PAIRING_GUESSES = 100  # all addresses together
 SEEN_EVERY_MS = 60_000  # last_seen / last_ip are saved at most once a minute per device
 NAME_MAX = 40
-PC_ONLY = "That can only be done on the PC"
+PC_ONLY = "That can only be done on the computer running MonitorApp"
 WRONG_CODE = "Wrong or expired code"
 
 _TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
@@ -124,6 +124,14 @@ def local_addresses(port: int) -> list[dict]:
             lan.append(ip)
     return [{"kind": kind, "address": ip, "url": f"http://{ip}:{port}/"}
             for kind, ips in (("lan", lan), ("tailscale", tailscale)) for ip in dict.fromkeys(ips)]
+
+
+def is_tailscale(ip: str) -> bool:
+    """A Tailscale address (100.64.0.0/10): the peer came in over the tailnet."""
+    try:
+        return ipaddress.ip_address(ip) in _TAILSCALE
+    except ValueError:
+        return False
 
 
 def _bind_error(exc: OSError, port: int) -> str:
@@ -232,20 +240,35 @@ class RemoteAccess:
             "listening": listening,
             "port": port,
             "error": error,
-            "addresses": local_addresses(port),
+            "tailscale_only": bool(settings["remote_tailscale_only"]),
+            "addresses": self._addresses(port),
             "devices": self.devices.public(current_id),
             "pairing": {"active": p is not None, "expires_at": p["expires_at"] if p else None},
         }
+
+    def _addresses(self, port: int) -> list[dict]:
+        """Where phones can reach this computer: with "Tailscale only" on, the LAN ones are left out."""
+        addresses = local_addresses(port)
+        if self.engine.get_settings()["remote_tailscale_only"]:
+            addresses = [a for a in addresses if a["kind"] == "tailscale"]
+        return addresses
+
+    def peer_allowed(self, ip: str) -> bool:
+        """Whether the remote listener takes a connection from ``ip`` at all (pairing and
+        the device cookie still apply). With "Tailscale only" on, only tailnet addresses:
+        on a server with a public address, nobody else even gets the pairing page."""
+        return not self.engine.get_settings()["remote_tailscale_only"] or is_tailscale(ip)
 
     def publish(self) -> None:
         # Every stream gets the same object; server.py marks its own device as current.
         self.bus.publish("remote", self.status())
 
     # -- the listener -------------------------------------------------------------------
-    def apply(self) -> None:
+    def apply(self, reconnect: bool = False) -> None:
         """Start, stop or move the remote listener to match the settings (thread-safe).
         A port that can't be bound is reported in status()["error"]; the dashboard
-        itself is never affected."""
+        itself is never affected. ``reconnect``: restart a running listener anyway, so that
+        open connections are dropped (after "Tailscale only" was turned on)."""
         with self._switch:
             settings = self.engine.get_settings()  # read here: the last switch sees the newest settings
             enabled, port = bool(settings["remote_access"]), settings["remote_port"]
@@ -254,6 +277,8 @@ class RemoteAccess:
             old = self._server
             unchanged = ((old is not None and enabled and old.server_address[1] == port)
                          or (old is None and not enabled and not self._error))
+            if reconnect and old is not None and enabled:
+                unchanged = False
             if not unchanged:  # (unchanged: e.g. a new port while it is off; only the status changes)
                 self._stop_listener()
                 if enabled:
@@ -262,7 +287,7 @@ class RemoteAccess:
                     self._set(None, None, "")
             server, error = self._server, self._error
         if not unchanged and server is not None:
-            urls = ", ".join(a["url"] for a in local_addresses(port))
+            urls = ", ".join(a["url"] for a in self._addresses(port))
             self.bus.log("info", f"Phone access is on: {urls}" if urls else f"Phone access is on (port {port})")
         elif not unchanged and error:
             self.bus.log("warning", f"Phone access could not start: {error}")
@@ -351,7 +376,7 @@ class RemoteAccess:
             old["timer"].cancel()
         timer.start()
         port = self.engine.get_settings()["remote_port"]
-        urls = [f"http://{a['address']}:{port}/pair?code={code}" for a in local_addresses(port)]
+        urls = [f"http://{a['address']}:{port}/pair?code={code}" for a in self._addresses(port)]
         self.bus.log("info", "Pairing a phone: scan the QR code on the PC with the phone's camera "
                              "(the code works once, for 10 minutes)")
         self.publish()

@@ -57,6 +57,8 @@ export function createPhoneAccessSection({ section, row, boundSwitch, boundInput
     attrs: { min: 1024, max: 65535, step: 1, inputmode: 'numeric', class: 'input input-port' },
   });
 
+  const tailscaleOnly = boundSwitch('remote_tailscale_only', { label: 'Tailscale only' });
+
   // --- status ------------------------------------------------------------------------------
   const badge = h('span', { class: 'status-badge' });
   const statusError = h('div', { class: 'inline-result is-bad', hidden: true });
@@ -95,6 +97,8 @@ export function createPhoneAccessSection({ section, row, boundSwitch, boundInput
     row('Allow phones to connect', 'Your phone opens MonitorApp in its browser, over your home Wi-Fi or Tailscale.', enable, { inline: true }),
     statusRow,
     row('Port', `The port phones connect to (${DEFAULT_PORT} unless something else uses it).`, port),
+    row('Tailscale only', 'Only devices on your Tailscale network can connect, not the Wi-Fi or the internet. '
+      + 'Turn this on for a server with a public address, or a PC on a network you don’t trust.', tailscaleOnly, { inline: true }),
     addressRow,
     safety,
     devicesRow);
@@ -123,12 +127,14 @@ export function createPhoneAccessSection({ section, row, boundSwitch, boundInput
     firewall.hidden = !remote.listening;
 
     // Addresses
-    const key = JSON.stringify(remote.addresses);
+    const key = JSON.stringify([remote.addresses, Boolean(store.settings.remote_tailscale_only)]);
     if (addressList.dataset.key !== key) {
       addressList.dataset.key = key;
       addressList.replaceChildren(...(remote.addresses.length ? remote.addresses.map(addressItem) : [
         h('div', { class: 'inline-result is-warn' }, icon('alert-triangle', { size: 15 }),
-          h('span', null, 'No home network or Tailscale address found. Connect this PC to your Wi-Fi or router, or start Tailscale.')),
+          h('span', null, store.settings.remote_tailscale_only
+            ? 'No Tailscale address found. Start Tailscale on this computer, or turn off Tailscale only.'
+            : 'No home network or Tailscale address found. Connect this PC to your Wi-Fi or router, or start Tailscale.')),
       ]));
     }
 
@@ -150,11 +156,11 @@ export function createPhoneAccessSection({ section, row, boundSwitch, boundInput
   // outcome, in case its event comes before the settings reply.
   let lastKey = '';
   store.on('settings', () => {
-    const k = `${store.settings.remote_access}|${store.settings.remote_port}`;
+    const k = `${store.settings.remote_access}|${store.settings.remote_port}|${store.settings.remote_tailscale_only}`;
     if (lastKey && k !== lastKey) setTimeout(refreshRemote, 300);
     lastKey = k;
   });
-  lastKey = `${store.settings.remote_access}|${store.settings.remote_port}`;
+  lastKey = `${store.settings.remote_access}|${store.settings.remote_port}|${store.settings.remote_tailscale_only}`;
   render();
   refreshRemote(); // addresses can change while the app runs (Wi-Fi, Tailscale)
   return { el, onShow: refreshRemote };
@@ -372,7 +378,7 @@ export function createThisPhoneSection({ section, row, onSignOut }) {
   signOutBtn.addEventListener('click', async () => {
     const ok = await confirmDialog({
       title: 'Sign out this phone?',
-      message: 'It can’t see or change MonitorApp any more until you pair it again with a new code from the PC. The monitors keep running.',
+      message: 'It can’t see or change MonitorApp any more until you pair it again with a new code from the computer running MonitorApp. The monitors keep running.',
       confirmLabel: 'Sign out',
       danger: true,
     });
@@ -386,7 +392,7 @@ export function createThisPhoneSection({ section, row, onSignOut }) {
     });
   });
   const label = h('span', { class: 'this-phone-label' }, 'This phone: ', nameEl);
-  const el = section('phone', 'This phone', 'Paired with MonitorApp on your PC. The monitors run there, even with this phone off.',
+  const el = section('phone', 'This phone', 'Paired with MonitorApp on your computer. The monitors run there, even with this phone off.',
     h('div', { class: 'setting-row is-inline this-phone' },
       h('div', { class: 'setting-label' }, h('span', { class: 'setting-label-text' }, label), h('div', { class: 'setting-help' }, pairedEl)),
       h('div', { class: 'setting-control' }, signOutBtn)),

@@ -168,7 +168,7 @@ def test_phone_access_is_off_by_default_and_listens_nowhere(eng, addresses):
         port = srv.server_address[1]
         status, data = local_json(port, "GET", "/api/remote")
         assert status == 200 and data == {
-            "enabled": False, "listening": False, "port": 8676, "error": "",
+            "enabled": False, "listening": False, "port": 8676, "error": "", "tailscale_only": False,
             "addresses": [{"kind": "lan", "address": "192.168.1.20", "url": "http://192.168.1.20:8676/"},
                           {"kind": "tailscale", "address": "100.101.102.103", "url": "http://100.101.102.103:8676/"}],
             "devices": [], "pairing": {"active": False, "expires_at": None}}
@@ -425,6 +425,7 @@ def test_some_things_can_only_be_done_on_the_pc(pc):
     assert phone.json("DELETE", "/api/remote/devices/d_missing") == (403, FORBIDDEN)
     assert phone.json("PUT", "/api/settings", {"remote_access": False}) == (403, FORBIDDEN)
     assert phone.json("PUT", "/api/settings", {"remote_port": pc.port + 1, "theme": "dark"}) == (403, FORBIDDEN)
+    assert phone.json("PUT", "/api/settings", {"remote_tailscale_only": True}) == (403, FORBIDDEN)
     assert pc.eng.get_settings()["theme"] == "system"
     # Sending the current values back (a whole settings form) is fine.
     status, settings = phone.json("PUT", "/api/settings", {"remote_access": True, "remote_port": str(pc.port),
@@ -694,5 +695,52 @@ def test_the_remote_event_object_has_no_code_and_no_tokens(pc):
         event, data = q.get(timeout=1)
     text = json.dumps(data)
     assert code not in text and phone.token not in text and "token_hash" not in text
-    assert set(data) == {"enabled", "listening", "port", "error", "addresses", "devices", "pairing"}
+    assert set(data) == {"enabled", "listening", "port", "error", "tailscale_only", "addresses", "devices", "pairing"}
     assert set(data["devices"][0]) == {"id", "name", "created_at", "last_seen", "last_ip", "current"}
+
+
+# =====================================================================================
+# Tailscale only
+# =====================================================================================
+def test_is_tailscale():
+    assert remote_mod.is_tailscale("100.101.102.103") and remote_mod.is_tailscale("100.64.0.1")
+    for ip in ("100.128.0.1", "100.63.255.255", "192.168.1.20", "127.0.0.1", "8.8.8.8", "::1", "", "nope"):
+        assert not remote_mod.is_tailscale(ip), ip
+
+
+def test_tailscale_only_refuses_other_addresses_and_drops_open_connections(pc):
+    phone = paired(pc)
+    sock, status_line, _ = open_stream(phone)
+    assert b"200" in status_line
+    status, settings = local_json(pc.local, "PUT", "/api/settings", {"remote_tailscale_only": True})
+    assert status == 200 and settings["remote_tailscale_only"] is True
+    # The open event stream (from 127.0.0.1, not a Tailscale address) is cut off...
+    sock.settimeout(5)
+    try:
+        while sock.recv(4096):
+            pass
+    except OSError:
+        pass
+    sock.close()
+    # ...and new connections are closed before a byte is read, even with a valid cookie.
+    with pytest.raises((ConnectionError, http.client.HTTPException, OSError)):
+        phone.call("GET", "/api/bootstrap")
+    status, remote = local_json(pc.local, "GET", "/api/remote")
+    assert remote["tailscale_only"] is True and remote["listening"] is True
+    assert remote["addresses"] == [{"kind": "tailscale", "address": "100.101.102.103",
+                                    "url": f"http://100.101.102.103:{pc.port}/"}]
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]
+    assert code["urls"] == [f"http://100.101.102.103:{pc.port}/pair?code={code['code']}"]
+    # A Tailscale peer still gets in (the address check is the only change).
+    assert pc.app.remote.peer_allowed("100.101.102.103") and not pc.app.remote.peer_allowed("192.168.1.30")
+    # Off again: the same phone works without pairing again.
+    assert local_json(pc.local, "PUT", "/api/settings", {"remote_tailscale_only": False})[0] == 200
+    assert phone.json("GET", "/api/bootstrap")[0] == 200
+
+
+def test_tailscale_only_in_a_hand_edited_settings_file_must_be_true_to_count(data_dir):
+    data_dir.mkdir(parents=True)
+    (data_dir / "settings.json").write_text(json.dumps({"remote_tailscale_only": "yes"}), "utf-8")
+    assert Storage(data_dir).load_settings()["remote_tailscale_only"] is False
+    (data_dir / "settings.json").write_text(json.dumps({"remote_tailscale_only": True}), "utf-8")
+    assert Storage(data_dir).load_settings()["remote_tailscale_only"] is True

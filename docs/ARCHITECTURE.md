@@ -10,6 +10,7 @@ phone can use the same UI over the home network or Tailscale (see below).
 main.py                     entry point (py main.py / run.bat); puts the old version back if an update fails to start
 monitorapp/
   app.py                    starts engine + server + window, CLI flags, one copy per data folder
+  control.py                --pair / --install-update: jobs for the running copy, through its local API
   engine.py                 tasks, proxy lists, settings; one thread per running task
   server.py                 stdlib HTTP server: JSON API + SSE + static UI (local and phone listeners)
   remote.py                 phone access: pairing codes, paired devices, the phone listener's life
@@ -212,8 +213,8 @@ itself is never stored or returned. `last_seen`/`last_ip` are saved at most once
 per device. Removing a device (any device from the PC; a phone only itself, which also
 clears its cookie) rejects its next request and closes its open event streams.
 
-**PC only** (a phone gets 403 `{"error": "That can only be done on the PC"}`): changing
-`remote_access` or `remote_port` (sending their current values back is fine), creating or
+**PC only** (a phone gets 403 `{"error": "That can only be done on the computer running
+MonitorApp"}`): changing `remote_access`, `remote_port` or `remote_tailscale_only` (sending their current values back is fine), creating or
 cancelling a pairing code, removing another device, and `POST /api/shutdown`. Everything
 else works from a phone, and its changes are logged with the device's name, e.g.
 `Phone 'Pixel 7': stopped Shopify · kith.com`.
@@ -223,6 +224,24 @@ else works from a phone, and its changes are logged with the device's name, e.g.
 UDP-connect trick toward 8.8.8.8 and 100.100.100.100 (which only looks up a route: nothing
 is sent). Loopback, link-local and public addresses are left out. Re-read on every request
 for the status.
+
+**Tailscale only** (`settings.remote_tailscale_only`, for a server with a public address):
+the phone listener's `Server.verify_request` asks `RemoteAccess.peer_allowed(ip)` and closes
+any connection whose peer isn't in 100.64.0.0/10 before reading a byte, so the rest of the
+internet doesn't even get the pairing page. Pairing and the device cookie still apply on
+top. Turning it on restarts a running listener (`apply(reconnect=True)`), which drops open
+connections from other addresses; the status `addresses` and the pairing URLs then list
+Tailscale addresses only. This is a filter on top of the trust model above, not a source
+of trust: a Tailscale peer is still a phone.
+
+**From a terminal** (`control.py`, for a server without a screen): `main.py --pair` and
+`main.py --install-update [VERSION]` find the running copy through the port in
+`data/instance.json` and use its local API like the PC's own page would (`X-MonitorApp`,
+`Origin: http://127.0.0.1:<port>`, no proxies). `--pair` turns phone access on if needed,
+makes a code and prints it with its URLs, and a QR code when the `qrencode` program is
+installed. `--install-update` checks GitHub, installs the newest release (or VERSION) and
+follows it until the copy started after the update answers, then reports that version or
+the update's `last_result` message. Neither starts the app or creates a data folder.
 
 ### Updates
 
@@ -439,11 +458,13 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
  "desktop_notifications": false,
  "remote_access": false,             // phone access on/off (PC only)
  "remote_port": 8676,                // 1024-65535, not the dashboard's port (PC only)
+ "remote_tailscale_only": false,     // phone listener refuses non-Tailscale peers (PC only)
  "update_check": true}               // check GitHub for a new release at start and once a day
 
 // RemoteStatus (phone access)
 {"enabled": true, "listening": true, "port": 8676,
  "error": "",                        // why it isn't listening although enabled (port in use, ...)
+ "tailscale_only": false,            // settings.remote_tailscale_only; addresses then lists Tailscale ones only
  "addresses": [{"kind": "lan|tailscale", "address": "192.168.1.20", "url": "http://192.168.1.20:8676/"}],
  "devices": [{"id": "d_...", "name": "Pixel 7", "created_at": ..., "last_seen": ..., "last_ip": "192.168.1.30",
               "current": false}],    // true for the phone that is asking

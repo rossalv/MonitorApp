@@ -57,7 +57,7 @@ export function createPairScreen({ reason = '', onPaired }) {
 
   const notice = {
     'signed-out': 'You signed this phone out. Pair it again to use MonitorApp here.',
-    removed: 'This phone isn’t paired any more: it was removed on the PC, or its pairing ran out. Pair it again to carry on.',
+    removed: 'This phone isn’t paired any more: it was removed on the computer running MonitorApp, or its pairing ran out. Pair it again to carry on.',
   }[reason];
 
   const form = h('form', { class: 'pair-form', novalidate: true },
@@ -66,11 +66,11 @@ export function createPairScreen({ reason = '', onPaired }) {
       codeInput,
       h('div', { class: 'field-help', id: `${codeId}-help` }, fromLink
         ? 'Filled in from the QR code. Tap Pair.'
-        : `The ${CODE_LENGTH}-character code under the QR code on the PC.`)),
+        : `The ${CODE_LENGTH}-character code under the QR code on the computer.`)),
     h('div', { class: 'field' },
       h('label', { class: 'field-label', for: nameId }, 'Name for this phone'),
       nameInput,
-      h('div', { class: 'field-help' }, 'Shown on the PC, so you can tell your devices apart.')),
+      h('div', { class: 'field-help' }, 'Shown on the computer, so you can tell your devices apart.')),
     result,
     pairBtn);
 
@@ -83,7 +83,7 @@ export function createPairScreen({ reason = '', onPaired }) {
     event.preventDefault();
     const code = cleanCode(codeInput.value);
     if (code.length !== CODE_LENGTH) {
-      showError(`Type the ${CODE_LENGTH}-character code shown on the PC.`);
+      showError(`Type the ${CODE_LENGTH}-character code shown on the computer.`);
       codeInput.setAttribute('aria-invalid', 'true');
       codeInput.focus();
       return;
@@ -96,7 +96,7 @@ export function createPairScreen({ reason = '', onPaired }) {
         onPaired(res.device || null);
       } catch (err) {
         showError(err.status === 403
-          ? 'That code is wrong or has expired. Check it, or on the PC click Pair a phone again for a new one.'
+          ? 'That code is wrong or has expired. Check it, or make a new one on the computer: Pair a phone again.'
           : err.message);
       }
     });
@@ -108,7 +108,8 @@ export function createPairScreen({ reason = '', onPaired }) {
       h('h1', { class: 'pair-title', id: 'pair-title' }, 'Pair this phone'),
       notice ? h('p', { class: 'pair-notice', role: 'status' }, icon('info', { size: 15 }), h('span', null, notice)) : null,
       h('ol', { class: 'pair-steps' },
-        h('li', null, 'On the PC, open MonitorApp: ', h('strong', null, 'Settings → Phone access → Pair a phone'), '.'),
+        h('li', null, 'On the computer running MonitorApp, open ', h('strong', null, 'Settings → Phone access → Pair a phone'),
+          '. On a server without a screen, run ', h('code', null, 'python3 main.py --pair'), ' in the MonitorApp folder.'),
         h('li', null, 'Scan the QR code with this phone’s camera, or type the code below.')),
       form,
       h('div', { class: 'pair-hint' },

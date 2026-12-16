@@ -933,7 +933,7 @@ def test_a_git_clone_is_not_updated(gh, app_dir, monkeypatch):
     assert exc.value.status == 409 and str(exc.value) == upd.GIT_CLONE
     (app_dir / ".git").rmdir()
     assert u.status()["can_install"] is True
-    assert u.status(remote=True)["cannot_install_reason"] == "Install updates on the PC."
+    assert u.status(remote=True)["cannot_install_reason"] == "Install updates on the computer running MonitorApp."
     assert gh.paths() == [f"/repos/{REPO}/releases/latest"]  # nothing was downloaded
 
 
@@ -1269,16 +1269,16 @@ def test_a_phone_sees_updates_but_installs_only_on_the_pc(pc, gh):
     try:
         status, body = phone.json("POST", "/api/update/check")
         assert status == 200 and body["available"] is True
-        assert (body["can_install"], body["cannot_install_reason"]) == (False, "Install updates on the PC.")
+        assert (body["can_install"], body["cannot_install_reason"]) == (False, "Install updates on the computer running MonitorApp.")
         event, data = next_event()
         while event != "update" or data["checking"]:
             event, data = next_event()
         assert data["available"] is True and data["can_install"] is False
-        assert data["cannot_install_reason"] == "Install updates on the PC."
+        assert data["cannot_install_reason"] == "Install updates on the computer running MonitorApp."
     finally:
         sock.close()
     assert phone.json("POST", "/api/update/install", {"version": "1.2.0"}) == (403, {"error": PC_ONLY})
-    assert phone.json("GET", "/api/update")[1]["cannot_install_reason"] == "Install updates on the PC."
+    assert phone.json("GET", "/api/update")[1]["cannot_install_reason"] == "Install updates on the computer running MonitorApp."
     assert phone.json("GET", "/api/bootstrap")[1]["update"]["can_install"] is False
     assert phone.json("POST", "/api/update/skip", {"version": "1.2.0"})[1]["skipped"] == "1.2.0"
     assert phone.call("GET", "/api/update", app_header=False)[0] == 403
