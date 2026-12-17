@@ -138,7 +138,11 @@ updates the alert's `discord` field (`alert_updated` event), the task's
 `discord_failures` count and log, and `discord_health` (see below).
 
 On quit, queued alerts get up to 5 s to go out; what is left is written to
-`data/outbox.json` and sent on the next start if under an hour old. Alerts still
+`data/outbox.json` and sent on the next start if under an hour old. Posts made while
+quitting time out within the time left, and a post still in flight at the deadline
+gets up to 1 s more to finish, so an alert that goes out is not saved as well. One
+that still hasn't finished is saved anyway (at least once: a rare duplicate rather
+than a lost alert). Alerts still
 `queued`/`retrying` that can't be sent any more are marked `failed`.
 
 ### Quitting and the single instance

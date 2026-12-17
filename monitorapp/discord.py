@@ -200,6 +200,7 @@ class DiscordNotifier:
     RETRY_BASE_S = 2.0       # first retry delay, doubling each time...
     RETRY_MAX_S = 600.0      # ...up to this
     RETRY_FOR_S = 3600.0     # then give up: the alert is stale by now
+    INFLIGHT_GRACE_S = 1.0   # on quit, how long past the deadline to wait for the post in flight
 
     def __init__(self, log: Callable[[str, str], None], poster=post_webhook,
                  on_result: Callable[[Delivery, str, str], None] | None = None):
@@ -234,7 +235,13 @@ class DiscordNotifier:
     def flush(self, timeout: float) -> list[dict]:
         """For quitting: try to send everything still queued within ``timeout``
         seconds, parked retries included. Returns what is still unsent (as JSON, to
-        save for the next start). Nothing more is sent after this."""
+        save for the next start). Nothing more is sent after this.
+
+        A post still in flight at the deadline gets up to ``INFLIGHT_GRACE_S`` more
+        to finish (its HTTP timeout is already cut to the time left), so an alert
+        that does go out is not also saved for the next start. If it still hasn't
+        finished, nobody knows whether Discord got it: it is saved anyway (at least
+        once: a rare duplicate beats a lost alert)."""
         with self._cond:
             self._deadline = time.monotonic() + timeout
             parked = [d for _, _, d in sorted(self._later)]  # older than the fresh ones
@@ -246,7 +253,13 @@ class DiscordNotifier:
                 if left <= 0:
                     break
                 self._cond.wait(left)
-            self._closed = True
+            self._closed = True  # the worker starts nothing new from here on
+            grace_end = time.monotonic() + self.INFLIGHT_GRACE_S
+            while self._inflight is not None:
+                left = grace_end - time.monotonic()
+                if left <= 0:
+                    break
+                self._cond.wait(left)
             unsent = ([self._inflight] if self._inflight is not None else []) + self._unsent \
                 + list(self._fresh) + [d for _, _, d in sorted(self._later)]
             self._fresh.clear()
@@ -313,7 +326,10 @@ class DiscordNotifier:
         if free_at > now:  # this webhook's rate limit is used up: wait without holding up others
             self._park(d, free_at)
             return
-        timeout = 15.0 if self._deadline is None else max(1.0, min(15.0, self._deadline - now))
+        # While quitting, keep the post within the time left (plus a little, so it can
+        # still finish inside flush()'s grace for the post in flight).
+        timeout = 15.0 if self._deadline is None \
+            else max(self.INFLIGHT_GRACE_S / 2, min(15.0, self._deadline - now))
         status, headers, body = self._post(d.url, d.payload, timeout=timeout)
         if 200 <= status < 300:
             if headers.get("x-ratelimit-remaining") == "0":

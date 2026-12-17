@@ -577,6 +577,60 @@ def test_flush_returns_what_could_not_be_sent_in_time():
     assert len(poster.calls) == 3  # retried both once while quitting, then nothing more
 
 
+class SlowPoster(FakePoster):
+    """A ``FakePoster`` whose every post takes ``delay`` seconds; records the timeouts asked for."""
+
+    def __init__(self, delay: float, *responses):
+        super().__init__(*responses)
+        self.delay = delay
+        self.timeouts: list[float] = []
+
+    def __call__(self, url, payload, timeout=15):
+        self.timeouts.append(timeout)
+        time.sleep(self.delay)
+        return super().__call__(url, payload, timeout)
+
+
+def slow_notifier(delay: float) -> tuple[DiscordNotifier, SlowPoster, list]:
+    results: list = []
+    poster = SlowPoster(delay)
+    n = DiscordNotifier(log=lambda level, msg: None, poster=poster,
+                        on_result=lambda d, status, error: results.append((d.payload, status)))
+    return n, poster, results
+
+
+def test_flush_waits_for_the_post_in_flight_instead_of_saving_it_for_the_next_start():
+    n, poster, results = slow_notifier(0.5)
+    n.send(WEBHOOK, {"n": 1})
+    wait_for(lambda: poster.timeouts)
+    left = n.flush(0.2)
+    time.sleep(0.5)  # in case the post finishes after flush() gave up on it
+    delivered = [payload for payload, status in results if status == "sent"]
+    assert not (delivered and left), "the alert was delivered and also saved to the outbox"
+    assert delivered == [{"n": 1}] and left == []
+
+
+def test_while_quitting_a_post_may_not_take_longer_than_the_time_left():
+    n, poster, _ = slow_notifier(0.3)
+    n.send(WEBHOOK, {"n": 1})
+    wait_for(lambda: poster.timeouts)
+    n.send(WEBHOOK, {"n": 2})
+    assert n.flush(0.5) == []
+    assert poster.timeouts[0] == 15.0 and poster.timeouts[1] <= DiscordNotifier.INFLIGHT_GRACE_S / 2
+
+
+def test_a_post_still_in_flight_after_the_grace_is_saved_for_the_next_start():
+    n, poster, results = slow_notifier(0.6)
+    n.INFLIGHT_GRACE_S = 0.1
+    n.send(WEBHOOK, {"n": 1})
+    n.send(WEBHOOK, {"n": 2})
+    wait_for(lambda: poster.timeouts)
+    left = n.flush(0.1)
+    assert [d["payload"] for d in left] == [{"n": 1}, {"n": 2}]  # unknown outcome: at least once
+    time.sleep(0.7)
+    assert len(poster.timeouts) == 1  # nothing new was started after flush()
+
+
 def test_send_now(monkeypatch):
     clock = FastClock()
     monkeypatch.setattr(discord, "time", clock)
