@@ -118,6 +118,10 @@ generation, so the newest runner always owns the state. A runner of an older
 generation can neither save the state nor send alerts, so a slow request that finishes
 after a wipe can't bring the old store's products back. Runners are started while the
 engine lock is held, so a concurrent start/stop never sees a runner that isn't alive yet.
+If a wiped state file can't be deleted (antivirus holding it), the restart, reset or
+delete still goes ahead and a warning is logged: the file is never loaded again, and
+deleting it is retried when the task's next runner starts and at quit (unless the new
+generation's first save overwrites it).
 
 State is saved at most every 5 s, right after a check that alerted, when the task
 stops, and at quit (also for a runner still stuck in a request).

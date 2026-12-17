@@ -1200,6 +1200,35 @@ def test_the_last_of_two_quick_restarts_still_alerts_and_saves_while_the_first_r
     assert eng.get_task(tid)["alerts"] == alerts and saved_n(data_dir, tid) == n   # R1 may do neither
 
 
+def test_a_state_file_that_cannot_be_deleted_does_not_stop_a_restart_or_a_delete(eng, data_dir, monkeypatch):
+    def held_by_antivirus(tid):
+        raise PermissionError(13, "The process cannot access the file", str(state_file(data_dir, tid)))
+
+    tid = add(eng, start=True)["id"]
+    wait_for(lambda: eng.get_task(tid)["alerts"] == 1 and saved_n(data_dir, tid) >= 2)
+    real_delete = eng.storage.delete_state
+    monkeypatch.setattr(eng.storage, "delete_state", held_by_antivirus)
+
+    eng.update_task(tid, {"config": {"url": "item-2"}})  # new store: the old state is wiped
+    wait_for(lambda: eng.get_task(tid)["alerts"] == 1)   # fresh baseline, so it alerts on its 2nd check
+    assert [a["title"] for a in eng.list_alerts()] == ["Item item-2", "Item item-1"]
+    assert any(m.startswith("Could not delete what this task saw before") for m in task_logs(eng, tid, "warning"))
+    eng.stop_task(tid)
+    wait_for(lambda: stopped(eng, tid))
+    assert saved_n(data_dir, tid) == eng.get_task(tid)["checks"]  # the new store's checks only
+
+    eng.reset_state(tid)                                 # not running: the file stays, but is never loaded
+    assert saved_n(data_dir, tid) > 0
+    eng.start_task(tid)
+    wait_for(lambda: eng.get_task(tid)["alerts"] == 2)   # counted from scratch again
+    eng.delete_tasks([tid])
+    assert eng.list_tasks() == [] and tid not in eng.runners
+    wait_for(lambda: EVENTS.count((tid, "teardown")) == 3)
+    monkeypatch.setattr(eng.storage, "delete_state", real_delete)
+    eng.shutdown(timeout=1)                              # the antivirus let go: the file goes at quit
+    assert not state_file(data_dir, tid).exists()
+
+
 def test_concurrent_starts_never_leave_a_runner_that_ignores_stop(eng, monkeypatch):
     real_start = engine_mod.TaskRunner.start
 

@@ -91,6 +91,7 @@ class TaskRunner(threading.Thread):
                 if not self.owns_state:
                     return
                 self.engine.storage.save_state(self.task_id, self.state)
+                self.engine._stale_state.discard(self.task_id)  # the file is this generation's now
             self._dirty = False
             self._last_save = time.monotonic()
         except Exception as exc:
@@ -123,7 +124,9 @@ class TaskRunner(threading.Thread):
         http = HttpClient(rotator=rotator, prefer=settings["http_client"], impersonate=settings["impersonate"],
                           timeout=float(settings["request_timeout_s"]), log=self._log)
         try:
-            state = eng.storage.load_state(self.task_id)
+            with eng._state_lock:
+                stale = self.task_id in eng._stale_state and not eng._delete_stale_state(self.task_id)
+            state = {} if stale else eng.storage.load_state(self.task_id)
         except OSError as exc:  # held by another program for longer than read_json waits
             self._log("warning", f"Could not read what this task saw before ({exc}); it will re-baseline")
             state = {}
@@ -255,6 +258,7 @@ class Engine:
         self.runners: dict[str, TaskRunner] = {}
         self._state_lock = threading.Lock()
         self._state_gen: dict[str, int] = {}  # see TaskRunner
+        self._stale_state: set[str] = set()  # wiped, but the file could not be deleted: never load it
         self.discord_health: dict = {"ok": None, "error": "", "ts": None}
         self.notifier = DiscordNotifier(log=lambda level, msg: self.bus.log(level, msg),
                                         on_result=self._on_discord_result)
@@ -309,6 +313,9 @@ class Engine:
                 log.warning("%d Discord alert(s) not sent yet; they will be sent on the next start", len(unsent))
             except Exception:
                 log.exception("Could not save the unsent Discord alerts")
+        with self._state_lock:
+            for tid in list(self._stale_state):
+                self._delete_stale_state(tid)  # so the next start doesn't load it either
         self._flush(force=True)
 
     def _resend_outbox(self) -> None:
@@ -733,7 +740,24 @@ class Engine:
         its state or send its alerts (see TaskRunner)."""
         with self._state_lock:
             self._state_gen[tid] = self._state_gen.get(tid, 0) + 1
+            self._stale_state.add(tid)
+            self._delete_stale_state(tid)
+
+    def _delete_stale_state(self, tid: str) -> bool:
+        """Delete a wiped state file (the caller holds ``_state_lock``). If it can't be
+        deleted (held by antivirus for longer than ``delete_state`` waits), the restart
+        or delete still goes ahead: the file is never loaded, and deleting it is tried
+        again when a runner of the task starts and at quit, unless a runner of the new
+        generation overwrites it first."""
+        try:
             self.storage.delete_state(tid)
+        except OSError as exc:
+            log.warning("Could not delete the state of task %s: %s", tid, exc)
+            self.bus.log("warning", f"Could not delete what this task saw before ({exc}); it is ignored",
+                         task_id=tid, task_name=self.tasks[tid]["name"] if tid in self.tasks else "")
+            return False
+        self._stale_state.discard(tid)
+        return True
 
     def _take_over_state(self, runner: TaskRunner, prev: TaskRunner) -> None:
         """``runner`` has waited for ``prev``, the runner it replaces.
