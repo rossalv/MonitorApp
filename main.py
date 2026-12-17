@@ -9,7 +9,8 @@ updater copies every file it replaces to data/updates/backup-<old version>/ and 
 the update in data/updates/pending.json. If the new version then fails before its
 server is up, the old files are put back and the old version starts again, once. If
 an update was cut off halfway (power cut), the old files are put back before anything
-starts. pending.json says "restoring" while files are being put back, so a restore that
+starts. A mistyped option or --pair / --install-update isn't a failed start: app.py
+marks those errors (monitorapp_not_a_start), and they roll nothing back. pending.json says "restoring" while files are being put back, so a restore that
 fails partway (a file held open) is tried again at every start until it is complete.
 This code is here, with the standard library only, because the new monitorapp package
 is the thing that failed: nothing below imports it before deciding.
@@ -58,8 +59,10 @@ def main(argv: list[str] | None = None) -> int:
         return _load_app()(argv)
     except KeyboardInterrupt:
         raise
-    except BaseException as exc:  # SystemExit too: a new version that rejects the old arguments
+    except BaseException as exc:  # SystemExit too: a new version that exits with an error
         if isinstance(exc, SystemExit) and exc.code in (None, 0, RESTART_EXIT_CODE):
+            raise
+        if getattr(exc, "monitorapp_not_a_start", False):  # app.py: a typo in the options, --pair...
             raise
         undone = _undo_failed_exe_update(data_dir) if FROZEN else _undo_failed_update(data_dir)
         if undone is None:

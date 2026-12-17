@@ -375,11 +375,17 @@ def main(argv: list[str] | None = None) -> int:
     jobs.add_argument("--install-update", nargs="?", const="", default=None, metavar="VERSION",
                       help="install the newest release (or VERSION) into the running copy, then restart it")
     argv = list(sys.argv[1:] if argv is None else argv)
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:  # a mistyped option (or --help)
+        raise _not_a_start(exc)
 
     data_dir = (args.data_dir or default_data_dir()).resolve()
     if args.pair or args.install_update is not None:
-        return _control(args, data_dir)
+        try:
+            return _control(args, data_dir)
+        except BaseException as exc:
+            raise _not_a_start(exc)
     data_dir.mkdir(parents=True, exist_ok=True)
     lock = _lock_after_update(data_dir) if args.after_update else _lock_data_dir(data_dir)
     if lock is None:
@@ -395,6 +401,14 @@ def main(argv: list[str] | None = None) -> int:
     if rc == RESTART_EXIT_CODE and os.environ.get("MONITORAPP_LAUNCHER") != "1":
         return _start_again(argv, data_dir)
     return rc
+
+
+def _not_a_start(exc: BaseException) -> BaseException:
+    """Mark an error as one that isn't this version failing to start (wrong arguments, a
+    job for the running copy): main.py's crash guard then doesn't roll an update back.
+    main.py reads the mark from the exception itself, without importing monitorapp."""
+    setattr(exc, "monitorapp_not_a_start", True)
+    return exc
 
 
 def _control(args: argparse.Namespace, data_dir: Path) -> int:

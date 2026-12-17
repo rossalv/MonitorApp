@@ -1279,6 +1279,39 @@ def test_the_crash_guard_never_loops(guarded):
     assert (guarded.root / "monitorapp" / "app.py").read_bytes() == BROKEN_APP
 
 
+def test_a_typo_or_a_job_for_the_running_copy_after_an_update_rolls_nothing_back(gh, guarded):
+    """The update installed, but the app was quit before it started again: pending.json
+    stays "installed". A mistyped option (argparse exits with 2) or --pair /
+    --install-update then isn't the new version failing to start."""
+    gh.zips["v1.2.0"] = guarded.zip
+    install_and_wait(make_updater(guarded.root))
+    # The real app as 1.2.0, so that its own argument parsing runs.
+    shutil.copytree(REPO_ROOT / "monitorapp", guarded.root / "monitorapp", dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    init = guarded.root / "monitorapp" / "__init__.py"
+    init.write_text(re.sub(r'__version__ = "[^"]*"', '__version__ = "1.2.0"', init.read_text("utf-8")), "utf-8")
+    after = tree(guarded.root, skip=("data/",))
+
+    for args in (["--prot", "1"], ["--pair", "--install-update"], ["--pair"], ["--install-update", "v1.2.0"]):
+        proc = run_main(guarded, *args)
+        assert proc.returncode in (1, 2), proc.stdout + proc.stderr
+        assert "Putting" not in proc.stdout, (args, proc.stdout)
+        assert pending(guarded.root)["state"] == "installed"
+        assert tree(guarded.root, skip=("data/",)) == after
+
+
+def test_a_new_version_that_exits_with_an_error_before_it_is_up_is_still_rolled_back(gh, guarded):
+    gh.zips["v1.2.0"] = guarded.zip
+    before = tree(guarded.root, skip=("data/",))
+    install_and_wait(make_updater(guarded.root))
+    (guarded.root / "monitorapp" / "app.py").write_bytes(b"import sys\n\n\ndef main(argv=None):\n    sys.exit(2)\n")
+    proc = run_main(guarded)
+    assert proc.returncode == upd.RESTART_EXIT_CODE, proc.stdout + proc.stderr
+    assert "MonitorApp 1.2.0 didn't start. Putting 1.1.0 back..." in proc.stdout
+    assert tree(guarded.root, skip=("data/",)) == before
+    assert pending(guarded.root)["state"] == "rolled_back"
+
+
 @pytest.mark.parametrize("data_arg", ["--data-dir", "--data"])  # argparse takes a shortening too
 def test_without_a_launcher_the_old_version_is_started_detached(gh, guarded, tmp_path, data_arg):
     """Started as "py main.py" from another folder, with a relative data folder: the
@@ -1923,6 +1956,17 @@ def test_the_exe_guard_leaves_other_failures_alone(exe_app, monkeypatch):
     with pytest.raises(RuntimeError):  # not the version the update put there
         main_mod.main(["--data-dir", str(exe_app.data)])
     assert started == [] and exe_app.exe.read_bytes() == NEW_EXE
+
+
+def test_the_exe_guard_leaves_a_typo_in_the_options_alone(exe_app, monkeypatch):
+    install_and_wait(exe_app.updater())
+    main_mod, started = frozen_main(monkeypatch, exe_app.exe)
+    monkeypatch.setattr(main_mod, "_load_app", lambda: app_mod.main)
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main(["--data-dir", str(exe_app.data), "--prot", "1"])
+    assert exc.value.code == 2
+    assert started == [] and exe_app.exe.read_bytes() == NEW_EXE
+    assert upd.read_json(exe_app.data / "updates" / "pending.json", {})["state"] == "installed"
 
 
 def test_an_exe_update_cut_off_after_the_swap_counts_as_installed(exe_app, monkeypatch):
