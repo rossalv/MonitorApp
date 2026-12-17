@@ -204,7 +204,8 @@ sends wrong codes on purpose can't keep the owner from pairing. After 100 wrong 
 (from at least 20 addresses) the code is cancelled; even then a guess has about a 1 in 10^10
 chance. A new code starts the counts again. Success creates a device and sets
 `monitorapp_device=<token>; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000` (no
-`Secure`: it is plain http on a private network; Tailscale encrypts its own traffic).
+`Secure` over plain http on a private network, where Tailscale encrypts its own traffic;
+`; Secure` when the phone came in over https through `tailscale serve`).
 Pairing, wrong codes, cancellations and expiry are logged.
 
 **Devices** live in `data/devices.json`: `[{id, name, token_hash, created_at, last_seen,
@@ -233,6 +234,20 @@ top. Turning it on restarts a running listener (`apply(reconnect=True)`), which 
 connections from other addresses; the status `addresses` and the pairing URLs then list
 Tailscale addresses only. This is a filter on top of the trust model above, not a source
 of trust: a Tailscale peer is still a phone.
+
+**https through `tailscale serve`** (iPhone browsers reload a plain-http page on every tap,
+even for a `#` link): `tailscale serve --bg http://127.0.0.1:<remote_port>` terminates TLS
+for `https://<machine>.<tailnet>.ts.net` and passes requests on to the phone listener from
+127.0.0.1, keeping `Host` and adding `X-Forwarded-For` (the phone's tailnet address, IPv4
+or fd7a:115c:a1e0::/48) and `X-Forwarded-Proto: https`. Those two headers are believed
+only on the phone listener and only from a loopback peer (`Handler._peer`); then they give
+the client's IP (pairing counts, `last_ip`), the expected `Origin` (`https://<Host>`) and
+the cookie's `Secure` flag. So `peer_allowed` lets loopback connect, and every request is
+then checked with `RemoteAccess.request_allowed(ip)` on the forwarded address (403 if
+"Tailscale only" refuses it, e.g. Tailscale Funnel passing on the internet, or a plain
+local connection). The status `addresses` start with `{"kind": "tailscale_https", ...}`
+for each `tailscale serve status --json` web handler whose `/` proxies to
+`http://127.0.0.1:<remote_port>` (cached 30 s), so the QR code and `--pair` use it first.
 
 **From a terminal** (`control.py`, for a server without a screen): `main.py --pair` and
 `main.py --install-update [VERSION]` find the running copy through the port in
@@ -465,7 +480,7 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
 {"enabled": true, "listening": true, "port": 8676,
  "error": "",                        // why it isn't listening although enabled (port in use, ...)
  "tailscale_only": false,            // settings.remote_tailscale_only; addresses then lists Tailscale ones only
- "addresses": [{"kind": "lan|tailscale", "address": "192.168.1.20", "url": "http://192.168.1.20:8676/"}],
+ "addresses": [{"kind": "tailscale_https|lan|tailscale", "address": "192.168.1.20", "url": "http://192.168.1.20:8676/"}],
  "devices": [{"id": "d_...", "name": "Pixel 7", "created_at": ..., "last_seen": ..., "last_ip": "192.168.1.30",
               "current": false}],    // true for the phone that is asking
  "pairing": {"active": false, "expires_at": 1765350600000 | null}}

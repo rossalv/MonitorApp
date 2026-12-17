@@ -17,13 +17,20 @@ import errno
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
+import os
 import queue
 import re
 import secrets
+import shutil
 import socket
+import subprocess
+import sys
 import threading
+import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .engine import ApiError, Engine
 from .util import new_id, now_ms
@@ -48,14 +55,17 @@ PC_ONLY = "That can only be done on the computer running MonitorApp"
 WRONG_CODE = "Wrong or expired code"
 
 _TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")  # a phone's tailnet IPv6 (seen through `tailscale serve`)
 _PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 
 
 # ----------------------------------------------------------------------------- helpers
-def device_cookie(token: str) -> str:
-    """Set-Cookie value for a newly paired device. No Secure flag: phone access is plain
-    http on the local network or Tailscale (which encrypts the traffic itself)."""
-    return f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={COOKIE_MAX_AGE}"
+def device_cookie(token: str, https: bool = False) -> str:
+    """Set-Cookie value for a newly paired device. Secure only when the phone came in over
+    https (Tailscale Serve): plain http on the local network or Tailscale (which encrypts
+    the traffic itself) couldn't send a Secure cookie back."""
+    secure = "; Secure" if https else ""
+    return f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={COOKIE_MAX_AGE}{secure}"
 
 
 def token_from_cookies(header: str | None) -> str:
@@ -126,10 +136,86 @@ def local_addresses(port: int) -> list[dict]:
             for kind, ips in (("lan", lan), ("tailscale", tailscale)) for ip in dict.fromkeys(ips)]
 
 
-def is_tailscale(ip: str) -> bool:
-    """A Tailscale address (100.64.0.0/10): the peer came in over the tailnet."""
+def is_loopback(ip: str) -> bool:
     try:
-        return ipaddress.ip_address(ip) in _TAILSCALE
+        return ipaddress.ip_address(ip).is_loopback
+    except ValueError:
+        return False
+
+
+# `tailscale serve` (https on the tailnet) proxies to 127.0.0.1:<remote_port>. Asking
+# Tailscale for its serve settings takes a moment, so the answer is kept for a while.
+SERVE_CACHE_S = 30.0
+_NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+_serve_cache: dict = {"at": -SERVE_CACHE_S, "port": None, "urls": []}
+_serve_lock = threading.Lock()
+
+
+def _tailscale_exe() -> str | None:
+    exe = shutil.which("tailscale")
+    if exe:
+        return exe
+    for path in ("/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                 r"C:\Program Files\Tailscale\tailscale.exe"):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def serve_urls_from_status(status: Any, port: int) -> list[str]:
+    """The https addresses in `tailscale serve status --json` whose "/" is proxied to this
+    computer's phone access port, e.g. ["https://server.tailnet.ts.net/"]."""
+    urls: list[str] = []
+    web = status.get("Web") if isinstance(status, dict) else None
+    if not isinstance(web, dict):
+        return urls
+    for hostport, conf in web.items():
+        handlers = conf.get("Handlers") if isinstance(conf, dict) else None
+        root = handlers.get("/") if isinstance(handlers, dict) else None
+        target = root.get("Proxy") if isinstance(root, dict) else None
+        if not isinstance(target, str) or not isinstance(hostport, str):
+            continue
+        if "://" not in target:
+            target = "http://" + target
+        try:
+            parts = urlsplit(target)
+            target_port = parts.port or 80
+        except ValueError:
+            continue
+        if parts.scheme != "http" or target_port != port or (parts.hostname or "") not in ("127.0.0.1", "localhost"):
+            continue
+        host, _, serve_port = hostport.rpartition(":")
+        if not host:
+            continue
+        urls.append(f"https://{host}/" if serve_port in ("", "443") else f"https://{host}:{serve_port}/")
+    return urls
+
+
+def tailscale_serve_urls(port: int) -> list[str]:
+    """Where `tailscale serve` offers phone access over https (cached; [] without Tailscale)."""
+    with _serve_lock:
+        if _serve_cache["port"] == port and time.monotonic() - _serve_cache["at"] < SERVE_CACHE_S:
+            return list(_serve_cache["urls"])
+    urls: list[str] = []
+    exe = _tailscale_exe()
+    if exe:
+        try:
+            done = subprocess.run([exe, "serve", "status", "--json"], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=5, **_NO_WINDOW)
+            if done.returncode == 0 and done.stdout.strip():
+                urls = serve_urls_from_status(json.loads(done.stdout), port)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            urls = []
+    with _serve_lock:
+        _serve_cache.update(at=time.monotonic(), port=port, urls=urls)
+    return urls
+
+
+def is_tailscale(ip: str) -> bool:
+    """A Tailscale address (100.64.0.0/10 or fd7a:115c:a1e0::/48): the peer came in over the tailnet."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        return addr in (_TAILSCALE if addr.version == 4 else _TAILSCALE_V6)
     except ValueError:
         return False
 
@@ -251,12 +337,22 @@ class RemoteAccess:
         addresses = local_addresses(port)
         if self.engine.get_settings()["remote_tailscale_only"]:
             addresses = [a for a in addresses if a["kind"] == "tailscale"]
-        return addresses
+        # https through `tailscale serve` first: iPhones reload plain http pages on every tap.
+        https = [{"kind": "tailscale_https", "address": urlsplit(url).hostname or "", "url": url}
+                 for url in tailscale_serve_urls(port)]
+        return https + addresses
 
     def peer_allowed(self, ip: str) -> bool:
         """Whether the remote listener takes a connection from ``ip`` at all (pairing and
         the device cookie still apply). With "Tailscale only" on, only tailnet addresses:
         on a server with a public address, nobody else even gets the pairing page."""
+        if is_loopback(ip):
+            return True  # maybe `tailscale serve`: request_allowed() decides once the headers are in
+        return self.request_allowed(ip)
+
+    def request_allowed(self, ip: str) -> bool:
+        """Whether a request from ``ip`` is served: the phone's own address, or the one that
+        `tailscale serve` forwards (a plain connection from this computer counts as 127.0.0.1)."""
         return not self.engine.get_settings()["remote_tailscale_only"] or is_tailscale(ip)
 
     def publish(self) -> None:
@@ -376,7 +472,7 @@ class RemoteAccess:
             old["timer"].cancel()
         timer.start()
         port = self.engine.get_settings()["remote_port"]
-        urls = [f"http://{a['address']}:{port}/pair?code={code}" for a in self._addresses(port)]
+        urls = [f"{a['url']}pair?code={code}" for a in self._addresses(port)]
         self.bus.log("info", "Pairing a phone: scan the QR code on the PC with the phone's camera "
                              "(the code works once, for 10 minutes)")
         self.publish()

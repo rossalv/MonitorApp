@@ -155,8 +155,19 @@ hidden console window, the title bar colour) don't apply.
 5. Updates: the phone shows when one is out; install it on the server with
    `python3 main.py --install-update`. MonitorApp restarts itself and the service carries on.
 
-Open MonitorApp on the phone at `http://<server>:8676` (its Tailscale address or name). Don't
-put it behind `tailscale serve` (https): pages load there but changes can't be saved.
+**Use https on an iPhone.** iPhone browsers reload a plain `http://` page whenever a link
+on it is tapped, so on `http://<server>:8676` every tab shows "Starting MonitorApp…" first.
+Serve it over https through Tailscale instead (once; it stays on after a reboot):
+
+1. Allow https on your tailnet: run `sudo tailscale serve --bg http://127.0.0.1:8676`. The
+   first time, it prints a link: open it, keep **HTTPS certificates** ticked, untick **Funnel**
+   (that would open it to the whole internet) and confirm. Then run the command again.
+2. `tailscale serve status` shows the address, like `https://server.your-tailnet.ts.net`.
+   `python3 main.py --pair` now prints that link first. Pair the phone there (a phone
+   paired on the old `http://` address pairs once more: it's a different site to the browser).
+
+Phone access must stay on (port 8676): Tailscale passes the phones' requests on to it, and
+**Tailscale only** still checks that they come from your tailnet.
 
 ## Tips
 

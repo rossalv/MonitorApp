@@ -13,8 +13,8 @@ import { icon } from '../icons.js';
 import { qrSvg } from '../qr.js';
 
 const DEFAULT_PORT = 8676;
-const KIND_LABELS = { lan: 'Home network', tailscale: 'Tailscale' };
-const KIND_ICONS = { lan: 'wifi', tailscale: 'globe' };
+const KIND_LABELS = { lan: 'Home network', tailscale: 'Tailscale', tailscale_https: 'Tailscale (https)' };
+const KIND_ICONS = { lan: 'wifi', tailscale: 'globe', tailscale_https: 'globe' };
 
 /** Re-read the phone access status (the 'remote' event also brings it). */
 function refreshRemote() {
@@ -323,7 +323,7 @@ export function openPairDialog() {
       chooser,
       url ? h('div', { class: 'pair-qr' }, qrSvg(url, { label: `QR code for ${url}` })) : h('div', { class: 'inline-result is-warn' },
         icon('alert-triangle', { size: 15 }), h('span', null, `No home network or Tailscale address found for this PC. On the phone, open http://<this PC’s address>:${store.remote.port || DEFAULT_PORT}/ and type the code.`)),
-      url ? h('p', { class: 'pair-network-note muted' }, kind === 'tailscale'
+      url ? h('p', { class: 'pair-network-note muted' }, kind.startsWith('tailscale')
         ? 'The phone needs Tailscale switched on.'
         : 'The phone must be on the same Wi-Fi as this PC.') : null,
       url ? h('div', { class: 'pair-url' }, h('code', null, url),

@@ -39,7 +39,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import APP_NAME, __version__
 from .engine import ApiError, Engine
-from .remote import CLEAR_COOKIE, PC_ONLY, WRONG_CODE, RemoteAccess, device_cookie, token_from_cookies
+from .remote import (CLEAR_COOKIE, PC_ONLY, WRONG_CODE, RemoteAccess, device_cookie, is_loopback,
+                     token_from_cookies)
 from .updater import ON_PHONE, Updater
 from .util import scrub_surrogates, valid_port
 
@@ -104,6 +105,7 @@ class Client:
     remote: bool = False
     device: dict | None = None  # the paired device (remote only)
     ip: str = ""
+    https: bool = False  # came in over https (through `tailscale serve`)
     set_cookie: str = ""  # a Set-Cookie value a route wants sent back
 
     @property
@@ -245,7 +247,7 @@ class App:
         if paired is None:
             raise ApiError(WRONG_CODE, 403)
         device, token = paired
-        client.set_cookie = device_cookie(token)
+        client.set_cookie = device_cookie(token, https=client.https)
         return {"ok": True, "device": {"id": device["id"], "name": device["name"]}}
 
     def _remove_device(self, client: Client, device_id: str) -> dict:
@@ -390,15 +392,28 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if self.remote:  # must be there, and be this very page (browsers send it with every write)
             host = (self.headers.get("Host") or "").lower()
-            return bool(origin and host) and origin.lower() == f"http://{host}"
+            scheme = "https" if self._peer()[1] else "http"
+            return bool(origin and host) and origin.lower() == f"{scheme}://{host}"
         return not origin or urlsplit(origin).netloc.lower() in self.allowed_hosts
 
-    def _client(self) -> Client:
+    def _peer(self) -> tuple[str, bool]:
+        """(the phone's address, whether it came in over https). On the phone listener, a
+        connection from this computer itself with X-Forwarded-For is `tailscale serve`
+        passing on a request from the tailnet: its headers name the phone. Those headers
+        are only believed from 127.0.0.1, which only programs on this computer can use."""
         ip = str(self.client_address[0]) if self.client_address else ""
+        if self.remote and is_loopback(ip):
+            forwarded = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if forwarded:
+                return forwarded, (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+        return ip, False
+
+    def _client(self) -> Client:
+        ip, https = self._peer()
         if not self.remote:
             return Client(ip=ip)
         token = token_from_cookies(self.headers.get("Cookie"))
-        return Client(remote=True, device=self.app.remote.devices.authenticate(token, ip), ip=ip)
+        return Client(remote=True, device=self.app.remote.devices.authenticate(token, ip), ip=ip, https=https)
 
     # -- verbs -------------------------------------------------------------------
     def do_GET(self) -> None:
@@ -426,6 +441,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self.remote and not self._host_ok():
                 self._send(403, b"Forbidden host", "text/plain")
+                return
+            if self.remote and not self.app.remote.request_allowed(self._peer()[0]):
+                # "Tailscale only": a local program, or Tailscale Funnel passing on the internet
+                self._send(403, b"Phone access is Tailscale only", "text/plain")
                 return
             parts = urlsplit(self.path)
             path = parts.path

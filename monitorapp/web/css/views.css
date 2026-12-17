@@ -662,7 +662,7 @@ a.alert-title:hover .alert-title-icon { color: var(--accent-text); }
   font-weight: 600;
 }
 .addr-kind .icon { color: var(--muted); }
-.addr-tailscale .icon { color: var(--accent-text); }
+.addr-tailscale .icon, .addr-tailscale_https .icon { color: var(--accent-text); }
 .addr-url { flex: 1; min-width: 0; padding: 0; border: 0; background: none; font-size: 12.5px; overflow-wrap: anywhere; }
 .remote-address .btn { flex: none; }
 .remote-safety { margin: 0; }

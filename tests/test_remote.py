@@ -32,20 +32,23 @@ FORBIDDEN = {"error": PC_ONLY}
 class Phone:
     """A browser on a phone: talks to the remote listener and keeps the device cookie."""
 
-    def __init__(self, port: int, addr: str = "127.0.0.1", host: str | None = None):
+    def __init__(self, port: int, addr: str = "127.0.0.1", host: str | None = None, forwarded: dict | None = None):
         self.port, self.addr = port, addr
         self.host = host or f"{addr}:{port}"
         self.token = ""
+        # As if `tailscale serve` passed the request on: X-Forwarded-For / -Proto on every request.
+        self.forwarded = forwarded or {}
+        self.scheme = "https" if self.forwarded.get("X-Forwarded-Proto") == "https" else "http"
 
     def call(self, method: str, path: str, body=None, *, origin: bool = True, app_header: bool = True,
              extra: dict | None = None) -> tuple[int, dict, bytes]:
-        headers = {"Host": self.host, "Connection": "close"}
+        headers = {"Host": self.host, "Connection": "close", **self.forwarded}
         if app_header:
             headers["X-MonitorApp"] = "1"
         if method != "GET":
             headers["Content-Type"] = "application/json"
             if origin:
-                headers["Origin"] = f"http://{self.host}"
+                headers["Origin"] = f"{self.scheme}://{self.host}"
         if self.token:
             headers["Cookie"] = f"theme=dark; monitorapp_device={self.token}"
         conn = http.client.HTTPConnection(self.addr, self.port, timeout=5)
@@ -89,6 +92,7 @@ def stop_server(srv) -> None:
 def addresses(monkeypatch):
     """A PC with a LAN and a Tailscale address (whatever this machine really has)."""
     monkeypatch.setattr(remote_mod, "_candidate_ips", lambda: ["192.168.1.20", "100.101.102.103"])
+    monkeypatch.setattr(remote_mod, "tailscale_serve_urls", lambda port: [])  # no `tailscale serve` here
 
 
 @pytest.fixture
@@ -704,7 +708,9 @@ def test_the_remote_event_object_has_no_code_and_no_tokens(pc):
 # =====================================================================================
 def test_is_tailscale():
     assert remote_mod.is_tailscale("100.101.102.103") and remote_mod.is_tailscale("100.64.0.1")
-    for ip in ("100.128.0.1", "100.63.255.255", "192.168.1.20", "127.0.0.1", "8.8.8.8", "::1", "", "nope"):
+    assert remote_mod.is_tailscale("fd7a:115c:a1e0::1234")  # a phone's tailnet IPv6
+    for ip in ("100.128.0.1", "100.63.255.255", "192.168.1.20", "127.0.0.1", "8.8.8.8", "::1", "fd7a:115c:a1e1::1",
+               "", "nope"):
         assert not remote_mod.is_tailscale(ip), ip
 
 
@@ -722,9 +728,11 @@ def test_tailscale_only_refuses_other_addresses_and_drops_open_connections(pc):
     except OSError:
         pass
     sock.close()
-    # ...and new connections are closed before a byte is read, even with a valid cookie.
-    with pytest.raises((ConnectionError, http.client.HTTPException, OSError)):
-        phone.call("GET", "/api/bootstrap")
+    # ...and new ones are refused, even with a valid cookie: a LAN address is closed before a
+    # byte is read; 127.0.0.1 (maybe `tailscale serve`) gets a 403 once its headers show it
+    # isn't passing on a request from the tailnet.
+    assert phone.call("GET", "/api/bootstrap")[0] == 403
+    assert not pc.app.remote.peer_allowed("192.168.1.30") and pc.app.remote.peer_allowed("127.0.0.1")
     status, remote = local_json(pc.local, "GET", "/api/remote")
     assert remote["tailscale_only"] is True and remote["listening"] is True
     assert remote["addresses"] == [{"kind": "tailscale", "address": "100.101.102.103",
@@ -744,3 +752,94 @@ def test_tailscale_only_in_a_hand_edited_settings_file_must_be_true_to_count(dat
     assert Storage(data_dir).load_settings()["remote_tailscale_only"] is False
     (data_dir / "settings.json").write_text(json.dumps({"remote_tailscale_only": True}), "utf-8")
     assert Storage(data_dir).load_settings()["remote_tailscale_only"] is True
+
+
+# =====================================================================================
+# https through `tailscale serve` (iPhones reload plain http pages on every tap)
+# =====================================================================================
+SERVE_HOST = "server.tail0ad822.ts.net"
+
+
+def through_serve(pc, ip: str = "100.101.102.103", proto: str = "https") -> Phone:
+    """A phone whose requests `tailscale serve` passes on to 127.0.0.1:<phone port>."""
+    return Phone(pc.port, host=SERVE_HOST, forwarded={"X-Forwarded-For": ip, "X-Forwarded-Proto": proto,
+                                                      "X-Forwarded-Host": SERVE_HOST})
+
+
+def test_serve_urls_from_status():
+    status = {"TCP": {"443": {"HTTPS": True}}, "Web": {
+        f"{SERVE_HOST}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8676"}}},
+        f"{SERVE_HOST}:8443": {"Handlers": {"/": {"Proxy": "http://localhost:8676"}}},
+        f"{SERVE_HOST}:9443": {"Handlers": {"/": {"Proxy": "127.0.0.1:8676"}}},
+        f"{SERVE_HOST}:10000": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8686"}}},  # the dashboard: never
+        f"{SERVE_HOST}:10001": {"Handlers": {"/": {"Proxy": "https+insecure://127.0.0.1:8676"}}},
+        f"{SERVE_HOST}:10002": {"Handlers": {"/app": {"Proxy": "http://127.0.0.1:8676"}}},
+        f"{SERVE_HOST}:10003": {"Handlers": {"/": {"Path": "/srv/www"}}},
+    }}
+    assert remote_mod.serve_urls_from_status(status, 8676) == [
+        f"https://{SERVE_HOST}/", f"https://{SERVE_HOST}:8443/", f"https://{SERVE_HOST}:9443/"]
+    for junk in (None, [], {}, {"Web": []}, {"Web": {"x": None}}, {"Web": {"x:443": {"Handlers": []}}}):
+        assert remote_mod.serve_urls_from_status(junk, 8676) == []
+
+
+def test_tailscale_serve_urls_without_tailscale(monkeypatch):
+    monkeypatch.setattr(remote_mod, "_tailscale_exe", lambda: None)
+    monkeypatch.setitem(remote_mod._serve_cache, "at", -1e9)
+    assert remote_mod.tailscale_serve_urls(8676) == []
+
+
+def test_the_https_address_comes_first_and_pairing_links_use_it(pc, monkeypatch):
+    monkeypatch.setattr(remote_mod, "tailscale_serve_urls", lambda port: [f"https://{SERVE_HOST}/"])
+    remote = local_json(pc.local, "GET", "/api/remote")[1]
+    assert [a["kind"] for a in remote["addresses"]] == ["tailscale_https", "lan", "tailscale"]
+    assert remote["addresses"][0] == {"kind": "tailscale_https", "address": SERVE_HOST, "url": f"https://{SERVE_HOST}/"}
+    started = local_json(pc.local, "POST", "/api/remote/pairing")[1]
+    assert started["urls"] == [f"https://{SERVE_HOST}/pair?code={started['code']}",
+                               f"http://192.168.1.20:{pc.port}/pair?code={started['code']}",
+                               f"http://100.101.102.103:{pc.port}/pair?code={started['code']}"]
+
+
+def test_a_phone_through_tailscale_serve_pairs_and_saves_with_tailscale_only(pc):
+    assert local_json(pc.local, "PUT", "/api/settings", {"remote_tailscale_only": True})[0] == 200
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    phone = through_serve(pc)
+    status, headers, body = phone.pair(code, "iPhone")
+    assert status == 200, body
+    assert "; Secure" in headers["set-cookie"]  # it came in over https
+    assert phone.json("GET", "/api/bootstrap")[0] == 200
+    assert phone.json("PUT", "/api/settings", {"sound": False})[0] == 200  # writes: Origin https://<host>
+    # The forwarded address is the one remembered (and used for pairing lockouts).
+    device = local_json(pc.local, "GET", "/api/remote")[1]["devices"][0]
+    assert device["last_ip"] == "100.101.102.103"
+    # The page's own origin over https only: http://<host> is another site.
+    status, _, _ = phone.call("PUT", "/api/settings", {"sound": True}, extra={"Origin": f"http://{SERVE_HOST}"})
+    assert status == 403
+    sock, status_line, _ = open_stream(phone, "".join(f"{k}: {v}\r\n" for k, v in phone.forwarded.items()))
+    assert b"200" in status_line
+    sock.close()
+
+
+def test_tailscale_only_refuses_what_tailscale_serve_passes_on_from_outside_the_tailnet(pc):
+    assert local_json(pc.local, "PUT", "/api/settings", {"remote_tailscale_only": True})[0] == 200
+    funnel = through_serve(pc, ip="203.0.113.9")  # Tailscale Funnel: someone on the internet
+    assert funnel.call("GET", "/pair")[0] == 403
+    assert funnel.call("GET", "/api/settings")[0] == 403
+    assert through_serve(pc, ip="fd7a:115c:a1e0::77").call("GET", "/api/settings")[0] == 401  # tailnet IPv6: not paired yet
+    # Without "Tailscale only", anyone who can reach the port may try to pair, as before.
+    assert local_json(pc.local, "PUT", "/api/settings", {"remote_tailscale_only": False})[0] == 200
+    assert funnel.call("GET", "/api/settings")[0] == 401
+
+
+def test_forwarded_headers_count_only_from_this_computer(pc, monkeypatch):
+    """X-Forwarded-For from a phone on the network is ignored: it can't pick its own address."""
+    monkeypatch.setattr(remote_mod, "is_loopback", lambda ip: False)
+    from monitorapp import server as server_mod
+    monkeypatch.setattr(server_mod, "is_loopback", lambda ip: False)
+    code = local_json(pc.local, "POST", "/api/remote/pairing")[1]["code"]
+    phone = Phone(pc.port, forwarded={"X-Forwarded-For": "100.101.102.103", "X-Forwarded-Proto": "https"})
+    phone.scheme = "http"  # the page really is plain http
+    status, headers, body = phone.pair(code)
+    assert status == 200, body
+    assert "Secure" not in headers["set-cookie"]
+    device = local_json(pc.local, "GET", "/api/remote")[1]["devices"][0]
+    assert device["last_ip"] == "127.0.0.1"
