@@ -43,6 +43,17 @@ def _backoff(failures: int, delay_s: float) -> float:
     return min(120.0, base * (2 ** max(0, failures - 1)))
 
 
+def _snapshot(value: Any) -> Any:
+    """Copy a monitor's state while its thread may be changing it. Each dict and list
+    is copied in one step, which another thread can't interrupt halfway, unlike
+    iterating over it to write JSON ("dictionary changed size during iteration")."""
+    if isinstance(value, dict):
+        return {k: _snapshot(v) for k, v in value.copy().items()}
+    if isinstance(value, list):
+        return [_snapshot(v) for v in value.copy()]
+    return value
+
+
 class TaskRunner(threading.Thread):
     """Runs one task's monitor. A restart (new name, delay, proxies, Stop then Start...)
     starts a new runner that first waits for the old one, which saves the task's state
@@ -90,7 +101,9 @@ class TaskRunner(threading.Thread):
             with self.engine._state_lock:  # so a wipe can't happen between the check and the write
                 if not self.owns_state:
                     return
-                self.engine.storage.save_state(self.task_id, self.state)
+                # At quit the monitor's own thread may still be changing the state.
+                state = self.state if threading.current_thread() is self else _snapshot(self.state)
+                self.engine.storage.save_state(self.task_id, state)
                 self.engine._stale_state.discard(self.task_id)  # the file is this generation's now
             self._dirty = False
             self._last_save = time.monotonic()
@@ -304,8 +317,13 @@ class Engine:
         for r in runners:
             r.join(max(0.1, deadline - time.monotonic()))
         for r in runners:
-            if r.is_alive():  # stuck in a request: keep what it has seen so far
-                r.save_state(force=True)
+            # A runner still waiting for a stuck one it replaces has no state yet: the
+            # stuck one has it. Only the one that owns the state can save it.
+            node: TaskRunner | None = r
+            while node is not None:
+                if node.is_alive():  # stuck in a request: keep what it has seen so far
+                    node.save_state(force=True)
+                node = node.prev
         unsent = self.notifier.flush(discord_timeout)
         if unsent:
             try:

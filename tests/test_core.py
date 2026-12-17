@@ -1229,6 +1229,49 @@ def test_a_state_file_that_cannot_be_deleted_does_not_stop_a_restart_or_a_delete
     assert not state_file(data_dir, tid).exists()
 
 
+def test_shutdown_saves_the_state_of_a_stuck_runner_that_a_restart_is_still_waiting_for(eng, data_dir):
+    tid = add(eng, start=True, config={"slow_ms": 1500, "slow_from": 4})["id"]
+    wait_for(lambda: slow_checks(tid))           # check 3 counted but not saved yet (throttled)
+    assert saved_n(data_dir, tid) == 2
+    eng.update_task(tid, {"name": "Renamed"})    # the new runner waits for the stuck one
+    eng.shutdown(timeout=0.2)
+    assert saved_n(data_dir, tid) == 3
+
+
+def test_shutdown_saves_a_state_the_stuck_monitor_is_still_changing(eng, data_dir, monkeypatch):
+    gate = threading.Event()
+    real_check = DummyMonitor.check
+
+    def check(monitor):  # the 3rd check keeps filling the state in until the app has quit
+        real_check(monitor)
+        if monitor.state["n"] == 3:
+            seen = monitor.state["seen"] = {str(i): i for i in range(5000)}
+            EVENTS.append((monitor.ctx.task_id, "busy"))
+            i = 0
+            while not gate.is_set():
+                key = str(i % 10000)
+                if seen.pop(key, None) is None:
+                    seen[key] = i
+                i += 1
+
+    monkeypatch.setattr(DummyMonitor, "check", check)
+    # Python 3.10-3.12 write indented JSON with the pure-Python encoder, which walks
+    # each dict step by step; 3.13's C encoder copies them first and hides the problem.
+    monkeypatch.setattr(json.encoder, "c_make_encoder", None)
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)                  # switch threads often, as a busy PC would
+    tid = add(eng, start=True)["id"]
+    try:
+        wait_for(lambda: (tid, "busy") in EVENTS)
+        eng.shutdown(timeout=0.2)
+        saved = json.loads(state_file(data_dir, tid).read_text("utf-8"))
+    finally:
+        gate.set()
+        sys.setswitchinterval(interval)
+    assert saved["n"] == 3 and saved["seen"]
+    assert not [m for m in task_logs(eng, tid) if m.startswith("Could not save monitor state")]
+
+
 def test_concurrent_starts_never_leave_a_runner_that_ignores_stop(eng, monkeypatch):
     real_start = engine_mod.TaskRunner.start
 

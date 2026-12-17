@@ -124,7 +124,8 @@ deleting it is retried when the task's next runner starts and at quit (unless th
 generation's first save overwrites it).
 
 State is saved at most every 5 s, right after a check that alerted, when the task
-stops, and at quit (also for a runner still stuck in a request).
+stops, and at quit (also for a runner still stuck in a request, even one a restart is
+still waiting for; its state is copied first, since its thread may still be changing it).
 
 ### Discord delivery
 
