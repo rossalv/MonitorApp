@@ -1520,14 +1520,16 @@ def test_the_app_restarts_into_the_new_version_and_the_window_reconnects(gh, app
     result = {}
     thread = start_app(args, result)
     try:
-        wait_for(lambda: ping(port), timeout=25)
+        # The server answers before the rest of the start is done (after_start() marks the
+        # update done just after, the window is decided later). restart.json goes last.
+        restart_info = data / "updates" / "restart.json"
+        wait_for(lambda: ping(port) and not restart_info.exists(), timeout=25)
         update = local_json(port, "GET", "/api/update")[1]
         assert update["last_result"] == {"ok": True, "from": "1.1.0", "to": "1.2.0", "message": "Updated to 1.2.0"}
         assert update["current"] == "1.2.0" and update["install"]["state"] == "idle"
         assert [t["id"] for t in local_json(port, "GET", "/api/tasks")[1]] == [tasks[0]["id"]]
         assert local_json(port, "GET", "/api/settings")[1]["default_delay_ms"] == 4321
         assert windows == [f"http://127.0.0.1:{port}/"]  # the open window reconnected: no second one
-        assert not (data / "updates" / "restart.json").exists()
         assert json.loads((data / "updates" / "pending.json").read_text())["state"] == "done"
     finally:
         call(port, "POST", "/api/shutdown", None, MUTATE)
