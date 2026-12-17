@@ -39,6 +39,7 @@ new one takes its name, and the app restarts into it. The new version deletes th
 from __future__ import annotations
 
 import ast
+import email.utils
 import hashlib
 import http.client
 import json
@@ -208,21 +209,47 @@ def _network_problem(exc: BaseException) -> str:
     return OFFLINE
 
 
+MAX_WAIT_SHOWN_S = 3600.0  # GitHub's limit is per hour: a longer wait is shown as an hour
+
+
+def _number(text: str) -> float | None:
+    """A finite number, or None ("nan", "inf" and junk included)."""
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _seconds_until(retry_after: str) -> float | None:
+    """Retry-After is seconds or an HTTP date (RFC 9110). None if it is neither."""
+    seconds = _number(retry_after)
+    if seconds is not None:
+        return seconds
+    try:
+        when = email.utils.parsedate_to_datetime(retry_after)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (when - datetime.now(timezone.utc)).total_seconds()
+
+
 def _http_problem(exc: urllib.error.HTTPError) -> str:
     headers = exc.headers or {}
     limited = exc.code == 429 or headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
     if exc.code in (403, 429) and limited:
         wait = None
-        try:
-            if headers.get("Retry-After"):
-                wait = float(headers["Retry-After"])
-            elif headers.get("X-RateLimit-Reset"):
-                wait = float(headers["X-RateLimit-Reset"]) - time.time()
-        except ValueError:
-            wait = None
+        if headers.get("Retry-After"):
+            wait = _seconds_until(headers["Retry-After"])
+        elif headers.get("X-RateLimit-Reset"):
+            reset = _number(headers["X-RateLimit-Reset"])
+            wait = None if reset is None else reset - time.time()
         when = "later"
         if wait is not None:
-            minutes = max(1, math.ceil(wait / 60))
+            minutes = max(1, math.ceil(min(wait, MAX_WAIT_SHOWN_S) / 60))
             when = f"in {minutes} minute{'' if minutes == 1 else 's'}"
         return f"GitHub allows 60 update checks an hour and they're used up for now. Try again {when}."
     return f"GitHub answered with an error (HTTP {exc.code}). Try again later."

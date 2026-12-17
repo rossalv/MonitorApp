@@ -6,6 +6,7 @@ http). Every install goes into an app folder under tmp_path, never into this rep
 
 from __future__ import annotations
 
+import email.utils
 import importlib.util
 import io
 import json
@@ -18,6 +19,7 @@ import sys
 import threading
 import time
 import zipfile
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -356,6 +358,30 @@ def test_github_errors_become_plain_messages(gh, app_dir, reply, message):
     status = u.check()
     assert status["check_error"] == message
     assert status["available"] is True and status["latest"]["version"] == "1.2.0"
+
+
+LIMITED = "GitHub allows 60 update checks an hour and they're used up for now. Try again {}."
+
+
+@pytest.mark.parametrize("headers, when", [
+    ({"Retry-After": "in 290 s as a date"}, "in 5 minutes"),
+    ({"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}, "in 1 minute"),  # already past
+    ({"Retry-After": "nan"}, "later"),
+    ({"Retry-After": "inf"}, "later"),
+    ({"Retry-After": "-inf"}, "later"),
+    ({"Retry-After": "1e400"}, "later"),
+    ({"Retry-After": "soon"}, "later"),
+    ({"Retry-After": "Wed, 99 Foo 2015 99:99:99 GMT"}, "later"),
+    ({"Retry-After": "1e12"}, "in 60 minutes"),  # never more than GitHub's hour
+    ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "nan"}, "later"),
+    ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "inf"}, "later"),
+])
+def test_an_odd_retry_after_still_gives_the_plain_rate_limit_message(gh, app_dir, headers, when):
+    if headers.get("Retry-After") == "in 290 s as a date":
+        future = datetime.now(timezone.utc) + timedelta(seconds=290)
+        headers = {"Retry-After": email.utils.format_datetime(future, usegmt=True)}
+    gh.latest_reply = 429, headers, b""
+    assert make_updater(app_dir).check()["check_error"] == LIMITED.format(when)
 
 
 def test_offline(gh, app_dir, monkeypatch):
