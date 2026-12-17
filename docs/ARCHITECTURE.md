@@ -301,7 +301,9 @@ plus certifi's), `User-Agent: MonitorApp/<version>`.
   run) equal to the tag; every `.py` outside `tests/` compiles on this Python
   (`compile()` only: a `main.py` with a syntax error would take the crash guard down with
   it). Entries under `data/`, `.venv/`, `venv/` and `.git/` are ignored.
-* **Install**: refused in a git clone ("Run git pull"); the .exe updates differently (below). App folder =
+* **Install**: refused in a git clone ("Run git pull"), and while `pending.json` is still
+  `installing` or `restoring` (the old files aren't all back yet; the backup it points to
+  is their only good copy, so `make_backup` never rebuilds that folder either); the .exe updates differently (below). App folder =
   the parent of the `monitorapp` package; the data folder, `.venv`, `venv` and `.git` are
   never touched. Identical files are skipped (run.bat may be running). A file renamed
   only in case gets the release's name. Every file that will be overwritten or deleted

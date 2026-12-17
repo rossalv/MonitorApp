@@ -1112,6 +1112,45 @@ def test_an_unfinished_rollback_is_never_marked_done(gh, app_dir, state):
     assert pending(app_dir)["state"] == state and (app_dir / "data" / "updates" / "backup-1.1.0").is_dir()
 
 
+@pytest.mark.parametrize("state", ["installing", "restoring"])
+def test_no_new_install_while_the_old_files_have_not_been_put_back(gh, app_dir, state):
+    """A restore that failed leaves the app on mixed files: a new install would rebuild
+    backup-1.1.0 (the only good copy) from them and lose its list of added files."""
+    gh.zips["v1.2.0"] = make_zip(NEW)
+    updates = app_dir / "data" / "updates"
+    backup = updates / "backup-1.1.0"
+    write_tree(backup, {"files/monitorapp/app.py": OLD["monitorapp/app.py"],
+                        "backup.json": json.dumps({"from": "1.1.0", "to": "1.2.0", "replaced": ["monitorapp/app.py"],
+                                                   "deleted": [], "added": ["monitorapp/extras/helper.py"],
+                                                   "dirs_added": []}).encode()})
+    (app_dir / "monitorapp" / "app.py").write_bytes(NEW["monitorapp/app.py"])  # half-updated
+    write_tree(updates, {"pending.json": json.dumps(
+        {"from": "1.1.0", "to": "1.2.0", "backup": "backup-1.1.0", "state": state}).encode()})
+    kept = tree(backup)
+    u = make_updater(app_dir)
+    status = u.check()
+    assert status["can_install"] is False
+    assert status["cannot_install_reason"] == ("The last update didn't finish and some of the old files haven't "
+                                               "been put back yet. Restart MonitorApp to put them back, then try "
+                                               "again.")
+    with pytest.raises(ApiError) as exc:
+        u.install("1.2.0")
+    assert exc.value.status == 409 and str(exc.value) == status["cannot_install_reason"]
+    assert tree(backup) == kept and pending(app_dir)["state"] == state
+    assert gh.paths() == [f"/repos/{REPO}/releases/latest"]  # nothing was downloaded
+
+    # Even if it got that far, the backup that pending.json points to is never rebuilt.
+    plan = upd.Plan(write=["monitorapp/app.py"])
+    with pytest.raises(upd.UpdateError, match="haven't been put back yet"):
+        upd.make_backup(plan, app_dir, updates, "1.1.0", "1.2.0")
+    assert tree(backup) == kept
+
+    # Once main.py has put everything back, installing works again.
+    write_tree(updates, {"pending.json": json.dumps(
+        {"from": "1.1.0", "to": "1.2.0", "backup": "backup-1.1.0", "state": "rolled_back"}).encode()})
+    assert u.status()["can_install"] is True
+
+
 def test_the_crash_guard_never_loops(guarded):
     (guarded.root / "monitorapp" / "app.py").write_bytes(BROKEN_APP)  # broken without an update
     proc = run_main(guarded)

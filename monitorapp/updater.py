@@ -112,6 +112,9 @@ NO_EXE = "This release has no MonitorApp.exe yet. Try again in a few minutes."
 NO_APP_FILES = "MonitorApp can't find its own files to update. Download the new version from GitHub."
 ON_PHONE = "Install updates on the computer running MonitorApp."
 BUSY_STATES = ("downloading", "verifying", "installing", "restarting")
+UNFINISHED = ("installing", "restoring")  # pending.json states main.py still has to undo
+NOT_PUT_BACK = ("The last update didn't finish and some of the old files haven't been put back yet. "
+                "Restart MonitorApp to put them back, then try again.")
 
 OFFLINE = "Couldn't reach GitHub. Check your internet connection."
 TIMED_OUT = "GitHub didn't answer in time. Try again in a minute."
@@ -855,12 +858,27 @@ def backup_name(version: str) -> str:
     return "backup-" + (re.sub(r"[^0-9A-Za-z._-]", "_", version)[:40] or "old")
 
 
+def unfinished_pending(updates_dir: Path) -> dict | None:
+    """``pending.json`` if it is still "installing" or "restoring": main.py hasn't put
+    the old files back yet, and its backup is the only good copy of them. Read without
+    side effects (read_json would move a damaged file aside)."""
+    try:
+        pending = json.loads((updates_dir / "pending.json").read_text("utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return pending if isinstance(pending, dict) and pending.get("state") in UNFINISHED else None
+
+
 def make_backup(plan: Plan, app_root: Path, updates_dir: Path, old_version: str, new_version: str) -> str:
     """Copy every file the install will overwrite or delete to
     ``updates_dir/backup-<old version>/files/`` and describe the install in its
     ``backup.json`` (main.py's crash guard reads it). Returns the backup's folder name."""
     name = backup_name(old_version)
     backup = updates_dir / name
+    pending = unfinished_pending(updates_dir)
+    if pending is not None and pending.get("backup") == name:
+        # Rebuilding it from the half-updated files would lose the only good copy.
+        raise UpdateError(NOT_PUT_BACK)
     try:
         if backup.exists():
             shutil.rmtree(backup)
@@ -1044,6 +1062,8 @@ class Updater:
         return self._exe_path or frozen_exe()
 
     def cannot_install_reason(self) -> str | None:
+        if unfinished_pending(self.updates_dir) is not None:
+            return NOT_PUT_BACK
         if self.exe() is not None:
             return None
         if (self.app_root / ".git").exists():
