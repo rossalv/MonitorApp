@@ -1636,6 +1636,29 @@ def test_proxy_lists(eng, data_dir):
     assert err.value.status == 404
 
 
+@BACKENDS
+def test_testing_proxies_reports_a_refused_redirect_as_that_proxys_result(eng, prefer, monkeypatch):
+    # Pretend "localhost" is this computer: a proxy that redirects there gets an HttpError.
+    monkeypatch.setattr(http_mod, "_is_loopback_host", lambda host: host == "localhost")
+    eng.update_settings({"http_client": prefer})
+    with serve(lambda h: (204, {}, b"")) as good, \
+            serve(lambda h: (302, {"Location": "http://localhost:9/api/settings"}, b"")) as bad:
+        out = eng.test_proxies({"proxies": f"{good[7:]}\n{bad[7:]}", "url": "http://shop.invalid/"})
+    assert (out["ok"], out["total"]) == (1, 2)
+    assert [(r["ok"], r["status"]) for r in out["results"]] == [(True, 204), (False, 302)]
+    assert out["results"][1]["error"].startswith("Refused a redirect from shop.invalid/ to this computer")
+
+
+def test_testing_proxies_reports_an_unexpected_error_as_that_proxys_result(eng, monkeypatch):
+    def broken(self, url, **kw):
+        raise ValueError("bad header")
+
+    monkeypatch.setattr(http_mod.HttpClient, "get", broken)
+    out = eng.test_proxies({"proxies": "10.0.0.1:80", "url": "http://shop.invalid/"})
+    assert out["results"] == [{"proxy": "10.0.0.1:80", "ok": False, "status": 0, "ms": None,
+                               "error": "Test failed: ValueError: bad header"}]
+
+
 def test_changing_a_proxy_list_restarts_the_tasks_using_it(eng):
     pid = eng.save_proxy_list({"name": "A", "proxies": "1.1.1.1:80"})["id"]
     tid = add(eng, start=True, proxy_list_id=pid)["id"]

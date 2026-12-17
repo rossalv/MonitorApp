@@ -983,6 +983,13 @@ class Engine:
                         "error": "" if ok else f"HTTP {resp.status}"}
             except NetworkError as exc:
                 return {"proxy": proxy.masked, "ok": False, "status": 0, "ms": None, "error": str(exc)[:160]}
+            except HttpError as exc:  # e.g. a refused redirect to this computer (RateLimited too)
+                return {"proxy": proxy.masked, "ok": False, "status": exc.status, "ms": None,
+                        "error": str(exc)[:160]}
+            except Exception as exc:  # one odd proxy must not fail the whole test with a 500
+                log.exception("Proxy test failed")
+                return {"proxy": proxy.masked, "ok": False, "status": 0, "ms": None,
+                        "error": f"Test failed: {type(exc).__name__}: {exc}"[:160]}
             finally:
                 client.close()
 
