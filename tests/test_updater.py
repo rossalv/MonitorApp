@@ -135,6 +135,7 @@ class FakeGitHub:
         self.content_length = True
         self.cut_off = False
         self.drip: float = 0.0  # > 0: send the zip 200 bytes at a time, this many seconds apart
+        self.drip_size = 200
         self.hits: list[tuple[str, dict]] = []
         self.assets: dict[int, bytes] = {}  # release files by asset id (served after a redirect)
         gh = self
@@ -147,10 +148,10 @@ class FakeGitHub:
                 for k, v in headers.items():
                     self.send_header(k, v)
                 self.end_headers()
-                if gh.drip and len(body) > 200:
-                    for i in range(0, len(body), 200):
+                if gh.drip and len(body) > gh.drip_size:
+                    for i in range(0, len(body), gh.drip_size):
                         try:
-                            self.wfile.write(body[i:i + 200])
+                            self.wfile.write(body[i:i + gh.drip_size])
                             self.wfile.flush()
                         except OSError:
                             return
@@ -932,6 +933,26 @@ def test_a_download_or_check_that_trickles_is_stopped(gh, tmp_path, monkeypatch)
     monkeypatch.setattr(upd, "CHECK_DEADLINE_S", 0.5)
     with pytest.raises(upd.UpdateError, match="didn't answer in time"):
         upd.fetch_latest()
+
+
+def test_a_server_that_sends_a_byte_at_a_time_is_stopped_at_the_deadline(gh, tmp_path, monkeypatch):
+    """Each byte restarts the socket's timeout, so only the deadline can stop it: it must
+    be looked at after every byte that arrives, not once 64 KiB have come in."""
+    gh.drip, gh.drip_size = 0.2, 1  # 60 bytes take 12 s
+    gh.zips["v1.2.0"] = b"z" * 60
+    monkeypatch.setattr(upd, "DOWNLOAD_DEADLINE_S", 1.0)
+    started = time.monotonic()
+    with pytest.raises(upd.UpdateError, match="The download was too slow and was stopped after"):
+        upd.download("v1.2.0", tmp_path)
+    assert 0.9 < time.monotonic() - started < 4 and list(tmp_path.iterdir()) == []
+    body = b'{"tag_name": "v1.2.0", "body": "' + b"x" * 30 + b'"}'
+    gh.latest_reply = (200, {"Content-Type": "application/json", "Content-Length": str(len(body))}, body)
+    monkeypatch.setattr(upd, "CHECK_DEADLINE_S", 1.0)
+    started = time.monotonic()
+    with pytest.raises(upd.UpdateError) as exc:
+        upd.fetch_latest()
+    assert str(exc.value) == "GitHub didn't answer in time. Try again in a minute."
+    assert 0.9 < time.monotonic() - started < 4
 
 
 def test_a_git_clone_is_not_updated(gh, app_dir, monkeypatch):

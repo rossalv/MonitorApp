@@ -284,7 +284,10 @@ def fetch_latest(etag: str = "") -> tuple[bool, dict | None, str]:
         with _open(f"{API_BASE}/repos/{REPO}/releases/latest", headers, API_TIMEOUT_S) as resp:
             raw = b""
             while len(raw) <= MAX_API_BYTES:
-                chunk = resp.read(64 * 1024)
+                # read1: whatever one recv brings. read() would wait for all 64 KiB, and
+                # every byte that trickles in restarts the socket timeout, so the deadline
+                # would only be looked at long after it passed.
+                chunk = resp.read1(64 * 1024)
                 if not chunk:
                     break
                 raw += chunk
@@ -368,7 +371,7 @@ def _download(url: str, headers: dict, final: Path, limit: int, not_found: str,
                 progress(0.0 if total else None)
             with open(part, "wb") as fh:
                 while True:
-                    chunk = resp.read(64 * 1024)
+                    chunk = resp.read1(64 * 1024)  # not read(): see fetch_latest
                     if not chunk:
                         break
                     got += len(chunk)
