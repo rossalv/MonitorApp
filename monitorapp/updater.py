@@ -1160,8 +1160,9 @@ class Updater:
             return
         next_check = 0.0
         while not self._closed:
+            # Not while an install is busy; after a failed one, checks go on as before.
             if self._get_settings().get("update_check", True) is not False and time.monotonic() >= next_check \
-                    and self._install["state"] == "idle":
+                    and self._install["state"] not in BUSY_STATES:
                 self.check(manual=False)
                 next_check = time.monotonic() + (RETRY_FAILED_CHECK_S if self._check_error else CHECK_EVERY_S)
             if self._sleep(self.tick):

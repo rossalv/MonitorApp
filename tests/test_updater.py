@@ -398,6 +398,20 @@ def test_automatic_checks_follow_the_setting(gh, app_dir):
         u.close()
 
 
+def test_automatic_checks_go_on_after_a_failed_install(gh, app_dir):
+    gh.zips["v1.2.0"] = make_zip({**NEW, "monitorapp/__init__.py": init_py("1.3.0")})  # fails its checks
+    u = make_updater(app_dir, first_delay=0.05, tick=0.05)
+    assert install_and_wait(u)["install"]["state"] == "failed"
+    checks = lambda: gh.paths().count(f"/repos/{REPO}/releases/latest")  # noqa: E731
+    assert checks() == 1
+    u.start()
+    try:
+        wait_for(lambda: checks() == 2, timeout=5)
+        assert u.status()["install"]["state"] == "failed"
+    finally:
+        u.close()
+
+
 def test_skip_unskip_and_the_events(gh, app_dir):
     events: list[tuple[str, dict]] = []
     u = make_updater(app_dir, publish=lambda e, d: events.append((e, d)))

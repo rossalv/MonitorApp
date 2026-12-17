@@ -283,7 +283,8 @@ plus certifi's), `User-Agent: MonitorApp/<version>`.
   prereleases) with the cached ETag; tags `v1.2.0` / `1.2.0` only (ASCII digits). The
   result is cached in `data/update.json` (`last_checked`, `etag`, `latest`, `skipped`,
   `last_result`). The app checks 20 s after it starts and then every 24 h (an hour after
-  a failed check) while `settings.update_check` is on; a manual check runs at most once a
+  a failed check) while `settings.update_check` is on and no install is busy (a failed
+  install doesn't stop them); a manual check runs at most once a
   minute. A check gives up after 60 s in all. Offline, rate limits (60 an hour without a
   token) and junk answers become plain messages in `check_error`.
 * **Download** (`POST /api/update/install`, PC only): the release zipball, every redirect
