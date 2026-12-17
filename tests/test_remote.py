@@ -457,6 +457,21 @@ def test_a_phone_cannot_slip_a_pc_only_switch_past_the_check_as_a_string(pc):
     assert phone.json("GET", "/api/tasks")[0] == 200
 
 
+def test_a_phone_gets_a_plain_message_for_an_internal_error_and_the_pc_the_details(pc, monkeypatch, caplog):
+    phone = paired(pc)
+
+    def broken() -> list:
+        raise RuntimeError("disk full at C:\\Users\\me\\MonitorApp\\data")
+
+    monkeypatch.setattr(pc.eng, "list_tasks", broken)
+    status, data = phone.json("GET", "/api/tasks")
+    assert (status, data) == (500, {"error": "Something went wrong. Details are in the log on the computer."})
+    assert local_json(pc.local, "GET", "/api/tasks") == (
+        500, {"error": "Internal error: RuntimeError: disk full at C:\\Users\\me\\MonitorApp\\data"})
+    logged = [r for r in caplog.records if r.name == "monitorapp.server" and r.exc_info]
+    assert len(logged) == 2 and all("GET /api/tasks" in r.getMessage() for r in logged)
+
+
 def test_a_phone_can_sign_itself_out(pc):
     phone = paired(pc)
     me = phone.json("GET", "/api/bootstrap")[1]["client"]["device"]["id"]

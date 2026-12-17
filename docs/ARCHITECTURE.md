@@ -203,7 +203,9 @@ on the PC, and writes need `Origin` to be exactly `http://<Host>`. The Host is n
 checked there: the cookie (`HttpOnly; SameSite=Strict`) is what stops DNS rebinding and
 CSRF. Responses carry the same `Cache-Control: no-store` and the CSP (with
 `frame-ancestors 'none'`) on index.html. Phone handlers time out after 120 s of silence,
-so a phone that left the network doesn't hold a thread.
+so a phone that left the network doesn't hold a thread. An unexpected error (500) gives a
+phone only `{"error": "Something went wrong. Details are in the log on the computer."}`;
+the PC gets `Internal error: <type>: <message>`, and both are logged with the traceback.
 
 **Pairing.** On the PC, `POST /api/remote/pairing` makes an 8-character Crockford base32
 code (from `secrets`), valid 10 minutes, single use, replacing any earlier one; the

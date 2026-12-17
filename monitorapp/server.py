@@ -95,6 +95,7 @@ class WebFiles:
 WEB_FILES = WebFiles(WEB_DIR)
 
 NOT_PAIRED = {"error": "not_paired"}
+PHONE_INTERNAL_ERROR = "Something went wrong. Details are in the log on the computer."
 REMOTE_OPEN = {("GET", "/api/ping"), ("POST", "/api/pair")}  # the only API calls an unpaired phone may make
 BULK_DONE = {"start": "started", "stop": "stopped", "delete": "deleted"}
 
@@ -311,6 +312,8 @@ class App:
                 return exc.status, {"error": str(exc)}
             except Exception as exc:
                 log.exception("API error on %s %s", method, path)
+                if client.remote:  # the details (file paths, ...) are for the PC's owner only
+                    return 500, {"error": PHONE_INTERNAL_ERROR}
                 return 500, {"error": f"Internal error: {type(exc).__name__}: {exc}"}
         if path_matched:
             return 405, {"error": "Method not allowed"}
