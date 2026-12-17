@@ -305,10 +305,23 @@ def _write_pending(data_dir: Path, pending: dict) -> None:
     path = data_dir / "updates" / "pending.json"
     tmp = path.with_name(f".pending.json.{os.getpid()}.tmp")
     try:
-        tmp.write_text(json.dumps(pending, indent=2), "utf-8")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(pending, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must not leave an empty note behind
         os.replace(tmp, path)
     except OSError as exc:
         _console(f"  Could not note what happened ({exc}).")
+        return
+    if os.name != "nt":  # the rename itself; Windows can't open a folder for this
+        try:
+            fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass  # some file systems refuse it; the file itself is on the disk
 
 
 def _read_pending(data_dir: Path) -> dict | None:

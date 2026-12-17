@@ -714,6 +714,62 @@ def test_an_update_installs_the_new_files_and_leaves_everything_else_alone(gh, a
     assert not list((app_dir / "data" / "updates").glob("*.zip*"))  # the download is deleted
 
 
+def record_fsyncs(monkeypatch) -> list:
+    """os.fsync, recording the path of each file or folder it syncs (Linux: /proc)."""
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("needs /proc to see what a file descriptor is")
+    events: list = []
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        events.append(("fsync", os.path.realpath(f"/proc/self/fd/{fd}")))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    return events
+
+
+def test_the_backup_is_on_the_disk_before_pending_json_says_installing(gh, app_dir, monkeypatch):
+    """A power cut mid-install is what the backup is for: its files, backup.json and the
+    folders that hold them are synced before pending.json becomes "installing"."""
+    gh.zips["v1.2.0"] = make_zip(NEW)
+    events = record_fsyncs(monkeypatch)
+    real_write_json = upd.write_json
+
+    def write_json(path, data):
+        if path.name == "pending.json":
+            events.append(("pending", data["state"]))
+        return real_write_json(path, data)
+
+    monkeypatch.setattr(upd, "write_json", write_json)
+    assert install_and_wait(make_updater(app_dir))["install"]["state"] == "restarting"
+    installing = events.index(("pending", "installing"))
+    synced = {path for kind, path in events[:installing] if kind == "fsync"}
+    backup = (app_dir / "data" / "updates" / "backup-1.1.0").resolve()
+    files = [p for p in backup.rglob("*") if p.is_file() and p.name != "backup.json"]
+    assert len(files) == 4  # 2 replaced, 2 deleted
+    assert {str(p) for p in files} <= synced
+    assert any(p.startswith(str(backup / ".backup.json.")) for p in synced)  # its temp file, then renamed
+    folders = {str(backup), str(backup.parent), str(backup / "files"), str(backup / "files" / "monitorapp"),
+               str(backup / "files" / "monitorapp" / "monitors"), str(backup / "files" / "tests")}
+    assert folders <= synced
+
+
+def test_the_crash_guard_syncs_pending_json(tmp_path, monkeypatch):
+    main_mod = load_main_py()
+    (tmp_path / "updates").mkdir()
+    events = record_fsyncs(monkeypatch)
+    real_replace = os.replace
+    monkeypatch.setattr(os, "replace", lambda src, dst: (events.append(("replace", str(dst))),
+                                                         real_replace(src, dst))[1])
+    main_mod._write_pending(tmp_path, {"from": "1.1.0", "to": "1.2.0", "state": "restoring"})
+    note = (tmp_path / "updates" / "pending.json").resolve()
+    assert json.loads(note.read_text())["state"] == "restoring"
+    assert [kind for kind, _ in events] == ["fsync", "replace", "fsync"]
+    assert events[0][1].startswith(str(note.parent / ".pending.json."))  # the temp file, before the rename
+    assert events[2][1] == str(note.parent)  # then the folder, so the rename itself is kept
+
+
 def test_release_entries_for_data_venv_and_git_are_never_installed(gh, app_dir):
     gh.zips["v1.2.0"] = make_zip(NEW, extra=[(f"{TOP}/data/settings.json", b'{"discord_webhook": ""}'),
                                              (f"{TOP}/.venv/pyvenv.cfg", b"evil"),

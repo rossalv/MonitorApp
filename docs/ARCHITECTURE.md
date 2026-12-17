@@ -309,7 +309,8 @@ plus certifi's), `User-Agent: MonitorApp/<version>`.
   never touched. Identical files are skipped (run.bat may be running). A file renamed
   only in case gets the release's name. Every file that will be overwritten or deleted
   is copied to `data/updates/backup-<old>/files/` with a `backup.json` list (replaced,
-  deleted, added, new folders) first. Then the monitors stop as on Quit (state saved,
+  deleted, added, new folders) first, all of it fsynced (the folders too, except on
+  Windows) so that a power cut can't leave empty backup files. Then the monitors stop as on Quit (state saved,
   queued Discord alerts sent), `data/updates/pending.json` (`{from, to, backup, state:
   "installing"}`) is written, files are written via a temp file + `os.replace` in the
   same folder (`monitorapp/__init__.py`, the version, last), and old files the release
@@ -347,7 +348,8 @@ plus certifi's), `User-Agent: MonitorApp/<version>`.
   version, `pending.json` becomes `restoring`, the backup is put back (the version file
   last), then `rolled_back` with "Version X didn't start, so MonitorApp went back to Y."
   and the old version starts again (exit code 75, or a detached start). It never loops:
-  `rolled_back` is never rolled back again. A `pending.json` still `installing` or
+  `rolled_back` is never rolled back again. It fsyncs each `pending.json` it writes (and
+  its folder, except on Windows). A `pending.json` still `installing` or
   `restoring` at start (power cut mid-install, or a file held open by antivirus during
   the restore) is undone before anything is imported, at every start until it is
   complete; `after_start()` never marks it `done`.

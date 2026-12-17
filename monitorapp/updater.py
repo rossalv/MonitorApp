@@ -884,6 +884,30 @@ def _copy_back(src: Path, dst: Path) -> None:
         raise
 
 
+def _fsync_file(path: Path) -> None:
+    """Make a copied file's bytes reach the disk (Windows needs a writable handle)."""
+    with open(path, "rb+") as fh:
+        os.fsync(fh.fileno())
+
+
+def _fsync_dir(path: Path) -> None:
+    """Make a folder's new entries reach the disk. POSIX only: Windows can't open a
+    folder this way (NTFS keeps its folder entries in its journal). Some file systems
+    refuse it; the files themselves were already synced."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def backup_name(version: str) -> str:
     return "backup-" + (re.sub(r"[^0-9A-Za-z._-]", "_", version)[:40] or "old")
 
@@ -902,7 +926,10 @@ def unfinished_pending(updates_dir: Path) -> dict | None:
 def make_backup(plan: Plan, app_root: Path, updates_dir: Path, old_version: str, new_version: str) -> str:
     """Copy every file the install will overwrite or delete to
     ``updates_dir/backup-<old version>/files/`` and describe the install in its
-    ``backup.json`` (main.py's crash guard reads it). Returns the backup's folder name."""
+    ``backup.json`` (main.py's crash guard reads it). Returns the backup's folder name.
+
+    Everything is synced to the disk before it returns, so before pending.json says
+    "installing": after a power cut mid-install the backup must not be empty files."""
     name = backup_name(old_version)
     backup = updates_dir / name
     pending = unfinished_pending(updates_dir)
@@ -916,13 +943,18 @@ def make_backup(plan: Plan, app_root: Path, updates_dir: Path, old_version: str,
         added = set(plan.added)
         replaced = [rel for rel in plan.write if rel not in added]
         deleted = plan.renamed + plan.delete
+        folders = {backup, files}
         for rel in replaced + deleted:
             dst = files / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(app_root / rel, dst)
+            _fsync_file(dst)
+            folders.update(p for p in dst.parents if p != backup and backup in p.parents)
         write_json(backup / "backup.json", {"from": old_version, "to": new_version, "created": now_iso(),
                                             "replaced": replaced, "deleted": deleted, "added": plan.added,
-                                            "dirs_added": plan.dirs_added})
+                                            "dirs_added": plan.dirs_added})  # synced by write_json
+        for folder in sorted(folders, key=lambda f: len(f.parts), reverse=True) + [updates_dir]:
+            _fsync_dir(folder)
     except OSError as exc:
         shutil.rmtree(backup, ignore_errors=True)
         raise UpdateError(f"Couldn't make a backup of the current version: {exc.strerror or exc}") from None
