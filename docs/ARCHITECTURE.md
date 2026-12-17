@@ -420,7 +420,8 @@ store redirects to the app (the HTTP client also refuses redirects from a site t
 127.0.0.1/localhost). Mutating requests (POST/PUT/DELETE) also need
 `Content-Type: application/json` and no foreign `Origin`. `GET /api/events` can't carry
 headers (EventSource), so it is refused when a `Sec-Fetch-Site` header is present and
-isn't `same-origin`. Responses are ASCII JSON (`\u` escapes). Errors are
+isn't `same-origin`; `HEAD /api/events` gets 405 (the stream never ends, so it would
+hold a thread). Responses are ASCII JSON (`\u` escapes). Errors are
 `{"error": "message"}` with 4xx/5xx.
 
 | Method | Path | Body / query | Returns |

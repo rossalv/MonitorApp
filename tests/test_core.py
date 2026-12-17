@@ -2025,6 +2025,23 @@ def test_the_event_stream_refuses_other_sites(server, site, allowed):
     assert status_line.startswith(b"HTTP/1.1 200" if allowed else b"HTTP/1.1 403")
 
 
+def test_head_on_the_event_stream_answers_at_once_with_no_body(server):
+    """HEAD /api/events must not start the stream (it would never end and hold a thread)."""
+    _, port = server
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+        sock.sendall(f"HEAD /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                     f"Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n".encode())
+        received = b""
+        try:
+            while chunk := sock.recv(4096):
+                received += chunk
+        except socket.timeout:
+            pytest.fail(f"HEAD /api/events was still open after 3 s: {received[:200]!r}")
+    head, _, body = received.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 405") and body == b""
+    assert b"text/event-stream" not in head
+
+
 @pytest.mark.parametrize("host", ["evil.test", "evil.test:{port}", "127.0.0.1", "localhost:1", ""])
 def test_unknown_host_headers_are_refused(server, host):
     eng, port = server

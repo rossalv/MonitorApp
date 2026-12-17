@@ -449,6 +449,9 @@ class Handler(BaseHTTPRequestHandler):
             parts = urlsplit(self.path)
             path = parts.path
             if path == "/api/events":
+                if self.command == "HEAD":  # the stream never ends: a HEAD would hold a thread forever
+                    self._json(405, {"error": "Method not allowed"}, {"Allow": "GET"})
+                    return
                 site = self.headers.get("Sec-Fetch-Site")
                 if site is not None and site != "same-origin":
                     self._json(403, {"error": "Cross-site request refused"})
