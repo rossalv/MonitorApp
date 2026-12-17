@@ -111,7 +111,10 @@ then loads, so nothing is lost or alerted twice.
 
 Each runner belongs to a **state generation** of its task (`Engine._state_gen`).
 Wiping the state (new task settings, *Reset*, delete) starts a new generation, and so
-does a new runner that gives up waiting for a stuck old one. A runner of an older
+does a new runner that gives up waiting for a stuck old one. Restarts can overlap (an
+edit while the new runner is still waiting): each runner waits for the one before it,
+and when that one had given up on a stuck runner, the next carries on in its
+generation, so the newest runner always owns the state. A runner of an older
 generation can neither save the state nor send alerts, so a slow request that finishes
 after a wipe can't bring the old store's products back. Runners are started while the
 engine lock is held, so a concurrent start/stop never sees a runner that isn't alive yet.

@@ -26,6 +26,7 @@ log = logging.getLogger("monitorapp.engine")
 
 MAX_DELAY_MS = 3_600_000
 STATE_SAVE_EVERY_S = 5.0
+PREV_RUNNER_WAIT_S = 60.0  # how long a new runner waits for the one it replaces
 OUTBOX_MAX_AGE_MS = 3_600_000  # Discord alerts left unsent at quit are sent on the next start if younger
 
 
@@ -98,10 +99,11 @@ class TaskRunner(threading.Thread):
     # -- main loop -------------------------------------------------------------------
     def run(self) -> None:  # noqa: C901 - the loop is clearer in one place
         eng = self.engine
-        if self.prev is not None and self.prev.is_alive():
-            self.prev.join(timeout=60)  # it saves the state this runner is about to load
-            if self.prev.is_alive():
-                eng._take_over_state(self)  # stuck in a request: it may no longer save or alert
+        prev = self.prev
+        if prev is not None:
+            if prev.is_alive():
+                prev.join(timeout=PREV_RUNNER_WAIT_S)  # it saves the state this runner is about to load
+            eng._take_over_state(self, prev)  # if it is stuck in a request, or gave up on a stuck one
         self.prev = None
         if self.stop_event.is_set():
             eng._set_runtime(self.task_id, status="idle", runner=self)
@@ -733,11 +735,18 @@ class Engine:
             self._state_gen[tid] = self._state_gen.get(tid, 0) + 1
             self.storage.delete_state(tid)
 
-    def _take_over_state(self, runner: TaskRunner) -> None:
-        """``runner`` gave up waiting for its stuck predecessor: from now on only
-        ``runner`` may save the task's state or send its alerts."""
+    def _take_over_state(self, runner: TaskRunner, prev: TaskRunner) -> None:
+        """``runner`` has waited for ``prev``, the runner it replaces.
+
+        If ``prev`` already took the state over from a stuck runner before it (and was
+        then stopped too, by an edit made while it waited), ``runner`` carries on in
+        ``prev``'s generation. If ``prev`` itself is still stuck in a request, ``runner``
+        starts a new generation: from now on only ``runner`` may save the task's state
+        or send its alerts, and nothing before it can."""
         with self._state_lock:
-            if runner.owns_state:
+            if prev.state_gen > runner.state_gen and prev.owns_state:
+                runner.state_gen = prev.state_gen  # only a takeover raises a runner's generation
+            if prev.is_alive() and runner.owns_state:
                 runner.state_gen = self._state_gen[runner.task_id] = runner.state_gen + 1
 
     # ------------------------------------------------------------------ runner callbacks

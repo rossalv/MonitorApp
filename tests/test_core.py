@@ -1167,6 +1167,39 @@ def test_shutdown_saves_the_state_of_a_runner_stuck_in_a_request(eng, data_dir):
     assert saved_n(data_dir, tid) == 3
 
 
+def test_the_last_of_two_quick_restarts_still_alerts_and_saves_while_the_first_runner_is_stuck(eng, data_dir,
+                                                                                                monkeypatch):
+    monkeypatch.setattr(engine_mod, "PREV_RUNNER_WAIT_S", 0.3)
+    gate = threading.Event()
+    first: list = []
+    real_check = DummyMonitor.check
+
+    def check(monitor):  # the first runner's 3rd check hangs, like a request that never returns
+        first[:] = first or [monitor]
+        if monitor is first[0] and monitor.state.get("n", 0) >= 2:
+            EVENTS.append((monitor.ctx.task_id, "stuck"))
+            gate.wait(10)
+        real_check(monitor)
+
+    monkeypatch.setattr(DummyMonitor, "check", check)
+    tid = add(eng, start=True, config={"repeat": True})["id"]
+    try:
+        wait_for(lambda: (tid, "stuck") in EVENTS and saved_n(data_dir, tid) == 2)
+        eng.update_task(tid, {"name": "A"})      # R2 waits for the stuck R1 ...
+        eng.update_task(tid, {"name": "B"})      # ... and R3 for R2, which gives up on R1 first
+        wait_for(lambda: eng.get_task(tid)["alerts"] >= 3)   # R3 alerts (repeat: on every check) ...
+        wait_for(lambda: saved_n(data_dir, tid) >= 4)        # ... and saves
+        eng.stop_task(tid)
+        wait_for(lambda: stopped(eng, tid))
+        alerts, n = eng.get_task(tid)["alerts"], saved_n(data_dir, tid)
+        assert n == eng.get_task(tid)["checks"]  # R1's 2 checks, then R3's from the state R1 saved
+    finally:
+        gate.set()                               # R1's request returns at last
+    wait_for(lambda: EVENTS.count((tid, "teardown")) == 2)  # R3's, then R1's
+    time.sleep(0.1)
+    assert eng.get_task(tid)["alerts"] == alerts and saved_n(data_dir, tid) == n   # R1 may do neither
+
+
 def test_concurrent_starts_never_leave_a_runner_that_ignores_stop(eng, monkeypatch):
     real_start = engine_mod.TaskRunner.start
 
