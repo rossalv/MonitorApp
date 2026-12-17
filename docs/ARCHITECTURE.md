@@ -14,6 +14,7 @@ monitorapp/
   engine.py                 tasks, proxy lists, settings; one thread per running task
   server.py                 stdlib HTTP server: JSON API + SSE + static UI (local and phone listeners)
   remote.py                 phone access: pairing codes, paired devices, the phone listener's life
+  phone_guard.py            refuses a phone's URLs and proxies that point at this computer
   updater.py                in-app updates: GitHub release check, download, checks, install, restart
   storage.py                JSON files in data/ (settings, tasks, proxies, alerts, state/)
   events.py                 event bus -> SSE, in-memory log & alert history
@@ -234,6 +235,21 @@ MonitorApp"}`): changing `remote_access`, `remote_port` or `remote_tailscale_onl
 cancelling a pairing code, removing another device, and `POST /api/shutdown`. Everything
 else works from a phone, and its changes are logged with the device's name, e.g.
 `Phone 'Pixel 7': stopped Shopify · kith.com`.
+
+**Not this computer from a phone** (`phone_guard.py`, called from `App._from_phone` and
+`App.update_settings`; the engine knows nothing about it): a phone gets 400 `{"error": "A
+phone can't point MonitorApp at this computer's own addresses. Do this on the computer."}`
+for any URL or proxy host in its request that is, or resolves to (`getaddrinfo`, every
+result), a loopback, unspecified or link-local address, `localhost`/`*.localhost`, or one of
+this computer's own addresses (`remote._candidate_ips`). That covers `POST/PUT /api/tasks`
+(every config field of kind `url`, each line, as typed and as the store type cleans it up,
+plus `webhook_url`), `PUT /api/settings` (`webhook_url`, `webhook_avatar_url`), `POST
+/api/webhook/test` (`url`), `POST /api/proxies/test` (`url`, `proxies`) and `POST/PUT
+/api/proxies` (proxy hosts). Otherwise a phone could make the app read or poke other
+services on this machine (a page task's text comes back in alerts). Only values the request
+sets or changes are checked, so a phone can still rename, stop or re-save a task, proxy list
+or settings the PC pointed at this computer. A name that can't be looked up is not refused.
+The PC is trusted: it can watch `http://localhost/...` pages.
 
 **Addresses** (`remote.local_addresses`): the PC's IPv4 addresses that are private
 (RFC 1918) or Tailscale (100.64.0.0/10), from `getaddrinfo(gethostname())` plus the

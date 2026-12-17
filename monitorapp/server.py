@@ -16,7 +16,8 @@ files to anyone (a phone must see the pairing screen), but every API request exc
 /api/ping and /api/pair needs a paired device's cookie (HttpOnly, SameSite=Strict:
 the defence against DNS rebinding and CSRF there, so the Host isn't checked), the
 X-MonitorApp header, and for writes an Origin equal to http://<Host>. A few things
-can only be done on the PC (see ``local=True`` routes and ``App.update_settings``).
+can only be done on the PC (see ``local=True`` routes and ``App.update_settings``), and
+a phone can't point the app at this computer's own addresses (``App._from_phone``).
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import APP_NAME, __version__
 from .engine import ApiError, Engine, switch_value
+from .phone_guard import refuse_this_computer
+from .proxies import parse_proxy, parse_proxy_list
 from .remote import (CLEAR_COOKIE, PC_ONLY, WRONG_CODE, RemoteAccess, device_cookie, is_loopback,
                      token_from_cookies)
 from .updater import ON_PHONE, Updater
@@ -149,20 +152,22 @@ class App:
         add("GET", "/api/settings", lambda q, b, c: e.get_settings())
         add("PUT", "/api/settings", lambda q, b, c: self.update_settings(b, c), note="changed settings")
         add("GET", "/api/tasks", lambda q, b, c: e.list_tasks())
-        add("POST", "/api/tasks", lambda q, b, c: e.create_tasks(b), note=_added_tasks)
+        add("POST", "/api/tasks", lambda q, b, c: e.create_tasks(self._from_phone(c, b, task=True)), note=_added_tasks)
         add("POST", "/api/tasks/bulk", lambda q, b, c: self._bulk(b), note=_bulk_done)
         add("GET", task, lambda q, b, c, tid: e.get_task(tid))
-        add("PUT", task, lambda q, b, c, tid: e.update_task(tid, b), note="edited {}")
+        add("PUT", task, lambda q, b, c, tid: e.update_task(tid, self._from_phone(c, b, task=tid)), note="edited {}")
         add("DELETE", task, lambda q, b, c, tid: self._delete_task(tid), note="deleted {}")
         add("POST", task + "/start", lambda q, b, c, tid: self._ok(e.start_task(tid)), note="started {}")
         add("POST", task + "/stop", lambda q, b, c, tid: self._ok(e.stop_task(tid)), note="stopped {}")
         add("POST", task + "/duplicate", lambda q, b, c, tid: e.duplicate_task(tid), note="duplicated {}")
         add("POST", task + "/reset-state", lambda q, b, c, tid: e.reset_state(tid), note="reset {}")
         add("GET", "/api/proxies", lambda q, b, c: e.list_proxy_lists())
-        add("POST", "/api/proxies", lambda q, b, c: e.save_proxy_list(b),
+        add("POST", "/api/proxies", lambda q, b, c: e.save_proxy_list(self._from_phone(c, b, proxies=True)),
             note=lambda b, res: f"added proxy list {res['name']}")
-        add("POST", "/api/proxies/test", lambda q, b, c: e.test_proxies(b))
-        add("PUT", "/api/proxies/(?P<pid>[\\w-]+)", lambda q, b, c, pid: e.save_proxy_list(b, pid),
+        add("POST", "/api/proxies/test",
+            lambda q, b, c: e.test_proxies(self._from_phone(c, b, proxies=True, url=True)))
+        add("PUT", "/api/proxies/(?P<pid>[\\w-]+)",
+            lambda q, b, c, pid: e.save_proxy_list(self._from_phone(c, b, proxies=pid), pid),
             note="edited proxy list {}")
         add("DELETE", "/api/proxies/(?P<pid>[\\w-]+)", lambda q, b, c, pid: self._ok(e.delete_proxy_list(pid)),
             note="deleted proxy list {}")
@@ -170,7 +175,8 @@ class App:
         add("DELETE", "/api/alerts", lambda q, b, c: self._ok(e.clear_alerts()), note="cleared Activity")
         add("GET", "/api/logs", lambda q, b, c: self.logs(q))
         add("DELETE", "/api/logs", lambda q, b, c: self._ok(e.bus.logs.clear()), note="cleared the log")
-        add("POST", "/api/webhook/test", lambda q, b, c: e.test_webhook(b), note="tested the Discord webhook")
+        add("POST", "/api/webhook/test", lambda q, b, c: e.test_webhook(self._from_phone(c, b, url=True)),
+            note="tested the Discord webhook")
         add("POST", "/api/shutdown", lambda q, b, c: self.shutdown(), local=True)
         # Phone access
         add("GET", "/api/remote", lambda q, b, c: self.remote.status(c.device_id))
@@ -234,12 +240,65 @@ class App:
             raise ApiError(PC_ONLY, 403)  # a phone can't turn phone access off (or move it) under itself
         if "remote_port" in changes and valid_port(body["remote_port"]) == self.remote.local_port:
             raise ApiError(f"Port {self.remote.local_port} is the dashboard's own port. Choose another port.")
+        if client.remote:  # only what changes: a phone may send the PC's own values back
+            refuse_this_computer(urls=[body[k] for k in ("webhook_url", "webhook_avatar_url")
+                                       if k in body and str(body[k] or "").strip() != before[k]])
         after = self.engine.update_settings(body)
         if changes:  # starts, stops or moves the phone listener right away
             self.remote.apply(reconnect=after["remote_tailscale_only"] and "remote_tailscale_only" in changes)
         if "update_check" in body and after["update_check"] != before["update_check"]:
             self.updater.settings_changed()
         return after
+
+    def _from_phone(self, client: Client, body: Any, *, task: bool | str = False, proxies: bool | str = False,
+                    url: bool = False) -> Any:
+        """Refuse a phone's request that would make the app fetch from, post to or connect
+        through this computer's own addresses (other services may listen there). Only
+        what the request sets or changes is checked, so a phone can still rename or stop a
+        task the PC pointed at this computer. ``task``/``proxies``: True for a new one, or
+        the id of the one being edited. Returns ``body`` for the engine."""
+        if not client.remote or not isinstance(body, dict):
+            return body  # the PC is trusted; the engine rejects a body that is not an object
+        urls: list[str] = [str(body.get("url") or "")] if url else []
+        hosts: list[str] = []
+        if task:
+            urls += self._task_urls(body, task if isinstance(task, str) else None)
+        if proxies and isinstance(body.get("proxies"), (str, list)):
+            plist = self.engine.proxy_lists.get(proxies) if isinstance(proxies, str) else None
+            old = set(plist["proxies"]) if plist else set()
+            hosts += [parse_proxy(line).host for line in parse_proxy_list(body["proxies"])[0] if line not in old]
+        refuse_this_computer(urls, hosts)
+        return body
+
+    def _task_urls(self, body: dict, tid: str | None) -> list[str]:
+        """The URLs a phone's new or edited task sets: every config field of kind url (each
+        line of a multi-line one, as typed and as the store type cleans it up) and its
+        webhook, leaving out the ones equal to the task's current values."""
+        existing: dict = {}
+        if tid:
+            try:
+                existing = self.engine.get_task(tid)
+            except ApiError:
+                return []  # the engine answers 404
+        cls = self.engine.monitors.get(existing.get("type") or body.get("type") or "")
+        config = body.get("config")
+        old = existing.get("config") or {}
+        urls = []
+        if cls and isinstance(config, dict):
+            for f in cls.fields:
+                if f.kind != "url" or not isinstance(config.get(f.key), str):
+                    continue
+                for line in (ln.strip() for ln in config[f.key].splitlines() if ln.strip()):
+                    try:
+                        cleaned = str(cls.validate({**config, f.key: line}).get(f.key) or "")
+                    except ValueError:
+                        cleaned = ""  # the engine refuses it anyway
+                    if old.get(f.key) not in (line, cleaned):
+                        urls += [line, cleaned]
+        webhook = str(body.get("webhook_url") or "").strip()
+        if webhook != existing.get("webhook_url", ""):
+            urls.append(webhook)
+        return urls
 
     def _pair(self, body: Any, client: Client) -> dict:
         if not client.remote:

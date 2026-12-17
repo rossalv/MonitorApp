@@ -472,6 +472,91 @@ def test_a_phone_gets_a_plain_message_for_an_internal_error_and_the_pc_the_detai
     assert len(logged) == 2 and all("GET /api/tasks" in r.getMessage() for r in logged)
 
 
+HERE = {"error": "A phone can't point MonitorApp at this computer's own addresses. Do this on the computer."}
+
+
+@pytest.fixture
+def public_dns(monkeypatch):
+    """shop.example resolves to a public address; every other name resolves as usual."""
+    real = socket.getaddrinfo
+
+    def fake(host, *args, **kwargs):
+        if host == "shop.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        if host == "sneaky.example":  # a public-looking name that points at this computer
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+        return real(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+
+
+def page_task(url: str) -> dict:
+    return {"type": "page", "config": {"url": url, "mode": "appears", "text": "Add to cart"}}
+
+
+def test_a_phone_cannot_point_a_page_task_at_this_computer(pc, public_dns):
+    phone = paired(pc)
+    port = closed_port()
+    for url in (f"http://127.0.0.1:{port}/", "http://localhost/", "localhost:9120", "http://[::1]/",
+                "http://0.0.0.0/", "http://169.254.169.254/latest/", "http://192.168.1.20/",  # the PC's LAN address
+                "http://2130706433/", "http://sneaky.example/", f"https://shop.example/\nhttp://127.0.0.1:{port}/"):
+        assert phone.json("POST", "/api/tasks", page_task(url)) == (400, HERE), url
+    assert phone.json("POST", "/api/tasks", {**page_task("https://shop.example/"),
+                                             "webhook_url": "http://127.0.0.1:9120/hook"}) == (400, HERE)
+    assert pc.eng.list_tasks() == []
+    # A public store is fine, and so is a name that can't be looked up (nothing is refused for that).
+    for url in ("https://shop.example/item", "https://no-such-host.invalid/"):
+        status, views = phone.json("POST", "/api/tasks", page_task(url))
+        assert status == 200 and views[0]["config"]["url"] == url
+    # The PC itself is trusted: it may watch a page on this computer.
+    status, views = local_json(pc.local, "POST", "/api/tasks", page_task(f"http://127.0.0.1:{port}/"))
+    assert status == 200 and views[0]["config"]["url"] == f"http://127.0.0.1:{port}/"
+
+
+def test_a_phone_can_still_rename_and_stop_a_pcs_task_on_this_computer(pc):
+    phone = paired(pc)
+    tid = local_json(pc.local, "POST", "/api/tasks", {**page_task("http://localhost:9/"),
+                                                     "webhook_url": "http://127.0.0.1:9/hook"})[1][0]["id"]
+    view = phone.json("GET", f"/api/tasks/{tid}")[1]
+    # The edit form sends the whole task back, unchanged URLs included.
+    status, edited = phone.json("PUT", f"/api/tasks/{tid}", {"name": "Mine", "config": view["config"],
+                                                            "webhook_url": view["webhook_url"]})
+    assert status == 200 and edited["name"] == "Mine"
+    assert phone.json("POST", f"/api/tasks/{tid}/stop") == (200, {"ok": True})
+    # Changing the URL to another address on this computer is refused.
+    assert phone.json("PUT", f"/api/tasks/{tid}", {"config": {**view["config"], "url": "http://localhost:8/"}}) \
+        == (400, HERE)
+    assert phone.json("PUT", f"/api/tasks/{tid}", {"webhook_url": "http://localhost:8/hook"}) == (400, HERE)
+    assert pc.eng.get_task(tid)["config"]["url"] == "http://localhost:9/"
+
+
+def test_a_phone_cannot_send_webhooks_or_proxies_to_this_computer(pc):
+    phone = paired(pc)
+    port = closed_port()
+    assert phone.json("POST", "/api/webhook/test", {"url": f"http://127.0.0.1:{port}/hook"}) == (400, HERE)
+    assert phone.json("PUT", "/api/settings", {"webhook_url": f"http://127.0.0.1:{port}/hook"}) == (400, HERE)
+    assert phone.json("PUT", "/api/settings", {"webhook_avatar_url": "http://localhost/a.png"}) == (400, HERE)
+    assert pc.eng.get_settings()["webhook_url"] == ""
+    assert phone.json("POST", "/api/proxies", {"name": "Here", "proxies": "1.2.3.4:80\n127.0.0.1:8080"}) \
+        == (400, HERE)
+    assert phone.json("POST", "/api/proxies", {"proxies": "http://user:pw@localhost:3128"}) == (400, HERE)
+    assert pc.eng.list_proxy_lists() == []
+    assert phone.json("POST", "/api/proxies/test", {"proxies": "127.0.0.1:8080"}) == (400, HERE)
+    assert phone.json("POST", "/api/proxies/test", {"proxies": "1.2.3.4:80", "url": "http://localhost/"}) \
+        == (400, HERE)
+    pid = phone.json("POST", "/api/proxies", {"name": "Resi", "proxies": "1.2.3.4:80"})[1]["id"]
+    assert phone.json("PUT", f"/api/proxies/{pid}", {"proxies": "1.2.3.4:80\n[::1]:8080"}) == (400, HERE)
+    # A proxy list the PC made with a proxy on this computer can still be renamed from a phone.
+    local = local_json(pc.local, "POST", "/api/proxies", {"name": "Local", "proxies": "127.0.0.1:8080"})[1]
+    status, renamed = phone.json("PUT", f"/api/proxies/{local['id']}", {"name": "Mine", "proxies": "127.0.0.1:8080"})
+    assert status == 200 and renamed["name"] == "Mine"
+    # The PC can do all of it.
+    assert local_json(pc.local, "PUT", "/api/settings", {"webhook_url": "http://127.0.0.1:9/hook"})[0] == 200
+    # ...and a phone saving the settings form back with the PC's webhook in it is fine.
+    assert phone.json("PUT", "/api/settings", {"webhook_url": "http://127.0.0.1:9/hook", "theme": "dark"})[0] == 200
+
+
 def test_a_phone_can_sign_itself_out(pc):
     phone = paired(pc)
     me = phone.json("GET", "/api/bootstrap")[1]["client"]["device"]["id"]
