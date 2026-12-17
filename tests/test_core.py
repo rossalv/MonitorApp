@@ -1750,6 +1750,30 @@ def test_settings_are_validated_and_clamped(eng, data_dir):
         eng.update_settings(["theme", "dark"])
 
 
+@pytest.mark.parametrize("value", ["false", "true", "", "0", 2, -1, 0.0, None, [], {}])
+def test_a_switch_setting_takes_only_true_or_false(eng, value):
+    """bool("false") is True: a string must not turn a switch on (or off)."""
+    before = eng.get_settings()
+    with pytest.raises(ApiError, match="Alert sound must be true or false") as err:
+        eng.update_settings({"sound": value, "theme": "dark"})
+    assert err.value.status == 400
+    assert eng.get_settings() == before  # nothing changed, not even the theme
+    with pytest.raises(ApiError, match="Check for updates automatically must be true or false"):
+        eng.update_settings({"update_check": value})
+    assert eng.get_settings() == before
+
+
+def test_switch_settings_over_http(server):
+    eng, port = server
+    status, _, body = call(port, "PUT", "/api/settings", {"sound": "false"}, MUTATE)
+    assert (status, json.loads(body)) == (400, {"error": "Alert sound must be true or false"})
+    assert eng.get_settings()["sound"] is False
+    for value in (True, False, 1, 0):
+        status, _, body = call(port, "PUT", "/api/settings", {"sound": value}, MUTATE)
+        assert status == 200 and json.loads(body)["sound"] is bool(value)
+    assert eng.get_settings()["sound"] is False
+
+
 def test_everything_persists_across_restarts(make_engine, data_dir):
     eng = make_engine()
     pid = eng.save_proxy_list({"name": "Resi", "proxies": "1.1.1.1:80"})["id"]

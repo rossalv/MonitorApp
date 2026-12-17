@@ -429,7 +429,7 @@ hold a thread). Responses are ASCII JSON (`\u` escapes). Errors are
 | GET | `/api/ping` | (no header needed) | `{app, version}` |
 | GET | `/api/bootstrap` | | `{app, version, meta, settings, discord_health, tasks, proxy_lists, alerts (newest first, 100), logs (oldest first, 400), remote: RemoteStatus, update: UpdateStatus, client: {remote: bool, device: {id, name} \| null}}` |
 | GET | `/api/meta` | | `{monitor_types: [TypeMeta], http_backends: {curl_cffi: bool, urllib: true}, impersonate_choices, in_venv: bool, install_curl_cffi}` |
-| GET/PUT | `/api/settings` | partial Settings | Settings |
+| GET/PUT | `/api/settings` | partial Settings; on/off settings take only `true`/`false` (or `1`/`0`), anything else is a 400 naming the setting | Settings |
 | GET | `/api/tasks` | | `[TaskView]` |
 | POST | `/api/tasks` | `{type, config, name?, delay_ms?, proxy_list_id?, webhook_url?, start?}` | `[TaskView]` (several when a `multi` field has several lines) |
 | GET/PUT/DELETE | `/api/tasks/{id}` | PUT: same fields as POST except `type` | TaskView / `{ok}` |

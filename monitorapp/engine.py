@@ -38,6 +38,28 @@ class ApiError(Exception):
         self.status = status
 
 
+# The on/off settings, as the Settings page names them (for error messages).
+SWITCH_NAMES = {
+    "resume_on_launch": "Resume running tasks on launch",
+    "sound": "Alert sound",
+    "desktop_notifications": "Desktop notifications",
+    "remote_access": "Phone access",
+    "remote_tailscale_only": "Tailscale only",
+    "update_check": "Check for updates automatically",
+}
+
+
+def switch_value(key: str, value: Any) -> bool:
+    """An on/off setting from a request: JSON true/false (or 1/0), anything else is a 400.
+    bool() would read the string "false" as on. server.py's PC-only check uses this too,
+    so a value can't pass that check as one thing and be saved as another."""
+    if value is True or value is False:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    raise ApiError(f"{SWITCH_NAMES.get(key, key)} must be true or false")
+
+
 def _backoff(failures: int, delay_s: float) -> float:
     base = max(delay_s, 2.0)
     return min(120.0, base * (2 ** max(0, failures - 1)))
@@ -419,7 +441,7 @@ class Engine:
                     continue
                 default = DEFAULT_SETTINGS[key]
                 if isinstance(default, bool):
-                    new[key] = bool(value)
+                    new[key] = switch_value(key, value)
                 elif key == "default_delay_ms":
                     new[key] = int(clamp(value, 250, MAX_DELAY_MS, default))
                 elif key == "request_timeout_s":

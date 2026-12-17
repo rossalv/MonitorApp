@@ -439,6 +439,24 @@ def test_some_things_can_only_be_done_on_the_pc(pc):
     assert len(local_json(pc.local, "GET", "/api/remote")[1]["devices"]) == 2
 
 
+def test_a_phone_cannot_slip_a_pc_only_switch_past_the_check_as_a_string(pc):
+    phone = paired(pc)
+    for value in ("false", "", 0.0, None):
+        status, data = phone.json("PUT", "/api/settings", {"remote_access": value, "theme": "dark"})
+        assert (status, data) == (400, {"error": "Phone access must be true or false"})
+        status, data = phone.json("PUT", "/api/settings", {"remote_tailscale_only": value, "theme": "dark"})
+        assert (status, data) == (400, {"error": "Tailscale only must be true or false"})
+    settings = pc.eng.get_settings()
+    assert (settings["remote_access"], settings["remote_tailscale_only"], settings["theme"]) == (True, False, "system")
+    assert pc.app.remote._server is not None
+    # The current values sent back as real booleans are still fine.
+    status, data = phone.json("PUT", "/api/settings", {"remote_access": True, "remote_tailscale_only": False,
+                                                       "sound": True})
+    assert status == 200 and (data["remote_access"], data["remote_tailscale_only"], data["sound"]) == (True, False, True)
+    assert phone.json("PUT", "/api/settings", {"remote_access": False}) == (403, FORBIDDEN)
+    assert phone.json("GET", "/api/tasks")[0] == 200
+
+
 def test_a_phone_can_sign_itself_out(pc):
     phone = paired(pc)
     me = phone.json("GET", "/api/bootstrap")[1]["client"]["device"]["id"]

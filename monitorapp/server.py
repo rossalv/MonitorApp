@@ -38,7 +38,7 @@ from typing import Any, Callable, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 from . import APP_NAME, __version__
-from .engine import ApiError, Engine
+from .engine import ApiError, Engine, switch_value
 from .remote import (CLEAR_COOKIE, PC_ONLY, WRONG_CODE, RemoteAccess, device_cookie, is_loopback,
                      token_from_cookies)
 from .updater import ON_PHONE, Updater
@@ -223,9 +223,11 @@ class App:
         if not isinstance(body, dict):
             raise ApiError("Expected a JSON object")
         before = self.engine.get_settings()
-        same = {"remote_access": lambda v: bool(v) == before["remote_access"],
+        # The same coercion as Engine.update_settings: what passes here is what gets saved.
+        same = {"remote_access": lambda v: switch_value("remote_access", v) == before["remote_access"],
                 "remote_port": lambda v: valid_port(v) == before["remote_port"],
-                "remote_tailscale_only": lambda v: bool(v) == before["remote_tailscale_only"]}
+                "remote_tailscale_only": lambda v: (switch_value("remote_tailscale_only", v)
+                                                    == before["remote_tailscale_only"])}
         changes = [k for k, is_same in same.items() if k in body and not is_same(body[k])]
         if client.remote and changes:
             raise ApiError(PC_ONLY, 403)  # a phone can't turn phone access off (or move it) under itself
