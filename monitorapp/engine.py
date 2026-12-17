@@ -159,6 +159,7 @@ class TaskRunner(threading.Thread):
         monitor: BaseMonitor | None = None
         setup_done = False
         failures = 0
+        rate_limits = 0  # 429s since the last good check, counted apart from other errors
         last_err = ""
         try:
             monitor = cls(ctx)
@@ -174,7 +175,7 @@ class TaskRunner(threading.Thread):
                     monitor.check()
                     if failures:
                         self._log("info", f"Recovered after {failures} failed check(s)")
-                    failures, last_err = 0, ""
+                    failures, rate_limits, last_err = 0, 0, ""
                     eng._set_runtime(self.task_id, status="running", last_check=now_ms(),
                                      latency_ms=int((time.monotonic() - t0) * 1000), inc_checks=True,
                                      runner=self)
@@ -184,12 +185,15 @@ class TaskRunner(threading.Thread):
                     failures += 1
                     level = "warning" if failures < 3 else "error"
                     if isinstance(exc, RateLimited):
+                        rate_limits += 1
                         if len(rotator) > 1:
                             wait = max(delay_s, 1.0)
                             msg = f"{exc} · rotating proxy"
                         else:
+                            # The store has throttled us: wait 30 s after the first 429, then
+                            # double for each one after it (max 120 s), never less than it asks.
                             wait = max(exc.retry_after or 0, _backoff(failures, delay_s),
-                                       30.0 if failures == 1 else 0)
+                                       min(120.0, 30.0 * 2 ** (rate_limits - 1)))
                             msg = f"{exc} · waiting {wait:.0f}s"
                     else:
                         wait = _backoff(failures, delay_s) if len(rotator) <= 1 else max(delay_s, 1.0)

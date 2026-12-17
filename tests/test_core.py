@@ -868,7 +868,7 @@ class DummyMonitor(BaseMonitor):
     fields = [
         Field("url", "Item", required=True, multi=True),
         Field("fail", "Fail with", kind="select", default="", options=[
-            {"value": v, "label": v} for v in ("", "monitor", "http", "ratelimit", "value", "setup")]),
+            {"value": v, "label": v} for v in ("", "monitor", "http", "ratelimit", "value", "setup", "network_then_ratelimit")]),
         Field("fail_times", "Fail this many checks", kind="number", default=0),
         Field("repeat", "Alert on every check after the first", kind="toggle", default=False),
         Field("content", "Message text"),
@@ -904,6 +904,8 @@ class DummyMonitor(BaseMonitor):
             EVENTS.append((self.ctx.task_id, f"slow check {self.state.get('n', 0) + 1}"))
             time.sleep(self.config["slow_ms"] / 1000)  # like a request through a slow proxy
         fail = self.config["fail"]
+        if fail == "network_then_ratelimit" and self.calls <= self.config["fail_times"]:
+            raise NetworkError("connection reset") if self.calls == 1 else RateLimited(429, "https://store.test/x", 3)
         if fail and fail != "setup" and self.calls <= self.config["fail_times"]:
             raise {"monitor": MonitorError("store is password protected"),
                    "http": HttpError(503, "https://store.test/x"),
@@ -1555,6 +1557,35 @@ def test_rate_limit_without_proxies_waits_at_least_30s(eng, fast_backoff):
     eng.stop_task(tid)
     wait_for(lambda: stopped(eng, tid))
     assert time.monotonic() - start < 2  # stopping cuts the wait short
+
+
+@pytest.fixture
+def failure_waits(monkeypatch) -> list[str]:
+    """Records every failure message (with its wait) and makes the waits themselves near-instant."""
+    msgs: list[str] = []
+    real_report = engine_mod.TaskRunner._report_failure
+
+    def report(self, exc, msg, *args):
+        msgs.append(msg)
+        real_report(self, exc, msg, *args)
+
+    monkeypatch.setattr(engine_mod.TaskRunner, "_report_failure", report)
+    monkeypatch.setattr(engine_mod, "random", SimpleNamespace(uniform=lambda a, b: 0.0001))
+    return msgs
+
+
+def test_repeated_rate_limits_without_proxies_wait_longer_each_time(eng, failure_waits):
+    tid = add(eng, start=True, config={"fail": "ratelimit", "fail_times": 4})["id"]
+    wait_for(lambda: eng.get_task(tid)["checks"] >= 1)
+    waits = [m.rsplit("· waiting ", 1)[1] for m in failure_waits]
+    assert waits == ["30s", "60s", "120s", "120s"]
+
+
+def test_a_rate_limit_after_a_network_error_still_waits_30s(eng, failure_waits):
+    tid = add(eng, start=True, config={"fail": "network_then_ratelimit", "fail_times": 2})["id"]
+    wait_for(lambda: eng.get_task(tid)["checks"] >= 1)
+    assert failure_waits[0] == "connection reset · retrying in 2s"
+    assert failure_waits[1] == "HTTP 429 (rate limited) from store.test/x, retry after 3s · waiting 30s"
 
 
 def test_rate_limit_with_proxies_rotates_instead_of_waiting(eng, fast_backoff):

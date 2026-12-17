@@ -75,7 +75,8 @@ That's all: the module is auto-imported and the UI builds the form from `fields`
 * Raise to report a failed check: `RateLimited` / `HttpError` / `NetworkError`
   (from `monitorapp.http`, e.g. via `resp.raise_for_status()`) or `MonitorError("msg")`
   for an expected, user-facing problem. The engine logs it, backs off (doubling, max
-  120 s; at least 30 s after a first 429 without proxies) and, with proxies, rotates to
+  120 s; without proxies, 429s since the last good check wait at least 30, 60, then
+  120 s, or the store's Retry-After if longer) and, with proxies, rotates to
   the next proxy instead of waiting. Any other exception is logged as a bug with its location.
 * `self.http`: per-task `HttpClient` with cookies, the task's proxy list (rotated per
   request, failing proxies benched 30-60 s) and the user's chosen backend.
