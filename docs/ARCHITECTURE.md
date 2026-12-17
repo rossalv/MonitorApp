@@ -258,9 +258,13 @@ or fd7a:115c:a1e0::/48) and `X-Forwarded-Proto: https`. Those two headers are be
 only on the phone listener and only from a loopback peer (`Handler._peer`); then they give
 the client's IP (pairing counts, `last_ip`), the expected `Origin` (`https://<Host>`) and
 the cookie's `Secure` flag. So `peer_allowed` lets loopback connect, and every request is
-then checked with `RemoteAccess.request_allowed(ip)` on the forwarded address (403 if
-"Tailscale only" refuses it, e.g. Tailscale Funnel passing on the internet, or a plain
-local connection). The status `addresses` start with `{"kind": "tailscale_https", ...}`
+then checked with `RemoteAccess.request_allowed(ip, funnel)` on the forwarded address (403
+`Phone access is Tailscale only` if "Tailscale only" refuses it, e.g. Tailscale Funnel
+passing on the internet, or a plain local connection). `tailscale serve` also marks what
+Funnel passes on with `Tailscale-Funnel-Request: ?1`; with "Tailscale only" on, a request
+carrying that header is refused whatever its forwarded address. Like the forwarded
+headers, it is only believed on the phone listener from a loopback peer
+(`Handler._via_funnel`). The status `addresses` start with `{"kind": "tailscale_https", ...}`
 for each `tailscale serve status --json` web handler whose `/` proxies to
 `http://127.0.0.1:<remote_port>` (cached 30 s), so the QR code and `--pair` use it first.
 

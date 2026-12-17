@@ -413,6 +413,13 @@ class Handler(BaseHTTPRequestHandler):
                 return forwarded, (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
         return ip, False
 
+    def _via_funnel(self) -> bool:
+        """Whether `tailscale serve` says this request came from the public internet through
+        Tailscale Funnel (it adds ``Tailscale-Funnel-Request: ?1``). Believed only where
+        X-Forwarded-For is (see _peer): on the phone listener, from a loopback peer."""
+        ip = str(self.client_address[0]) if self.client_address else ""
+        return self.remote and is_loopback(ip) and self.headers.get("Tailscale-Funnel-Request") is not None
+
     def _client(self) -> Client:
         ip, https = self._peer()
         if not self.remote:
@@ -447,7 +454,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.remote and not self._host_ok():
                 self._send(403, b"Forbidden host", "text/plain")
                 return
-            if self.remote and not self.app.remote.request_allowed(self._peer()[0]):
+            if self.remote and not self.app.remote.request_allowed(self._peer()[0], funnel=self._via_funnel()):
                 # "Tailscale only": a local program, or Tailscale Funnel passing on the internet
                 self._send(403, b"Phone access is Tailscale only", "text/plain")
                 return

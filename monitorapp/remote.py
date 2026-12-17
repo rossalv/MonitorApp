@@ -350,10 +350,12 @@ class RemoteAccess:
             return True  # maybe `tailscale serve`: request_allowed() decides once the headers are in
         return self.request_allowed(ip)
 
-    def request_allowed(self, ip: str) -> bool:
+    def request_allowed(self, ip: str, funnel: bool = False) -> bool:
         """Whether a request from ``ip`` is served: the phone's own address, or the one that
-        `tailscale serve` forwards (a plain connection from this computer counts as 127.0.0.1)."""
-        return not self.engine.get_settings()["remote_tailscale_only"] or is_tailscale(ip)
+        `tailscale serve` forwards (a plain connection from this computer counts as 127.0.0.1).
+        ``funnel``: `tailscale serve` marked it as coming from the internet through Tailscale
+        Funnel, which "Tailscale only" refuses whatever the forwarded address."""
+        return not self.engine.get_settings()["remote_tailscale_only"] or (is_tailscale(ip) and not funnel)
 
     def publish(self) -> None:
         # Every stream gets the same object; server.py marks its own device as current.

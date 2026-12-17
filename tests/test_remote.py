@@ -863,6 +863,28 @@ def test_tailscale_only_refuses_what_tailscale_serve_passes_on_from_outside_the_
     assert funnel.call("GET", "/api/settings")[0] == 401
 
 
+def test_tailscale_only_refuses_tailscale_funnel_even_with_a_tailnet_address(pc):
+    """`tailscale serve` marks what Funnel passes on from the internet with Tailscale-Funnel-Request."""
+    assert local_json(pc.local, "PUT", "/api/settings", {"remote_tailscale_only": True})[0] == 200
+    funnel = through_serve(pc)  # X-Forwarded-For 100.101.102.103
+    funnel.forwarded["Tailscale-Funnel-Request"] = "?1"
+    for path in ("/pair", "/api/ping", "/api/settings"):
+        status, _, body = funnel.call("GET", path)
+        assert (status, body) == (403, b"Phone access is Tailscale only")
+    status, _, _ = funnel.call("POST", "/api/pair", {"code": "ABCD-EFGH"})
+    assert status == 403
+    assert through_serve(pc).call("GET", "/api/settings")[0] == 401  # without the header: served as before
+    # The header counts only from this computer, like X-Forwarded-For.
+    from monitorapp import server as server_mod
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(server_mod, "is_loopback", lambda ip: False)
+        mp.setattr(remote_mod, "is_tailscale", lambda ip: ip == "127.0.0.1")  # as if 127.0.0.1 were a tailnet peer
+        assert Phone(pc.port, forwarded={"Tailscale-Funnel-Request": "?1"}).call("GET", "/api/settings")[0] == 401
+    # Without "Tailscale only", Funnel is let through to pairing, as before.
+    assert local_json(pc.local, "PUT", "/api/settings", {"remote_tailscale_only": False})[0] == 200
+    assert funnel.call("GET", "/api/settings")[0] == 401
+
+
 def test_forwarded_headers_count_only_from_this_computer(pc, monkeypatch):
     """X-Forwarded-For from a phone on the network is ignored: it can't pick its own address."""
     monkeypatch.setattr(remote_mod, "is_loopback", lambda ip: False)
