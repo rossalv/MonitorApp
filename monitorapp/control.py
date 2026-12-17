@@ -129,6 +129,10 @@ def pair(running: Running, out: Callable[[str], None] = print, wait: float = 5.0
 # ----------------------------------------------------------------------------- --install-update
 def install_update(running: Running, version: str = "", out: Callable[[str], None] = print,
                    timeout: float = 600.0, poll: float = 1.0) -> int:
+    # "v1.2.0" means 1.2.0: the server accepts both, and reports the version without the v.
+    version = version.strip()
+    if version[:1] in ("v", "V"):
+        version = version[1:]
     status = running.call("POST", "/api/update/check", {})
     if status.get("check_error"):
         raise ControlError(f"Couldn't check for updates: {status['check_error']}")

@@ -132,6 +132,18 @@ def test_install_update_reports_a_version_that_was_put_back():
         control.install_update(run, "", out=lambda m: None, poll=0)
 
 
+def test_install_update_accepts_a_version_with_a_v_in_front():
+    run = FakeRunning([
+        checked(), {}, {"install": {"state": "installing"}}, control.ControlError("down"),
+        {"current": "1.5.0", "install": {"state": "idle"}},
+    ])
+    out: list[str] = []
+    assert control.install_update(run, "v1.5.0", out=out.append, poll=0) == 0
+    assert run.calls[1] == ("POST", "/api/update/install", {"version": "1.5.0"})
+    assert out[0] == "Installing MonitorApp 1.5.0 (now 1.4.1)..."
+    assert out[-1] == "MonitorApp 1.5.0 is running."
+
+
 def test_install_update_when_up_to_date_or_not_allowed():
     out: list[str] = []
     assert control.install_update(FakeRunning([checked(available=False)]), "", out=out.append) == 0
