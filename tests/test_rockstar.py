@@ -374,6 +374,29 @@ def test_new_page_found_in_a_check_cut_short_is_announced_next_check(store):
     assert [a.title for a in cap.alerts] == ["Mystery Drop"]
 
 
+def test_a_drop_bigger_than_one_check_loads_the_rest_next_check_without_false_alerts(store):
+    monitor, cap = baselined(pdp_per_check=0)   # no rotation, so only the new-page loads count
+    slugs = [f"buy-drop-item-{n:02d}" for n in range(25)]
+    for n, slug in enumerate(slugs):
+        store.add_sku(f"DROP-{n}", f"itemDrop{n:02d}", f"Drop Item {n:02d}")
+        store.add_merch_page(slug, f"itemDrop{n:02d}", f"Drop Item {n:02d}")
+    reload_sitemap_next_check(monitor)
+    monitor.check()
+    loaded = [s for s in slugs if store.data_requests(f"merchandise/{s}")]
+    assert len(loaded) == rockstar.NEW_PAGES_FETCHED_PER_CHECK == 20
+    assert cap.kinds() == ["new"] * 20
+    assert all(a.description != "New product page in the sitemap — no product data yet" for a in cap.alerts)
+    assert len(monitor.state["new_pages"]) == 5
+
+    cap.clear()
+    monitor.check()
+    assert all(store.data_requests(f"merchandise/{s}") == 1 for s in slugs)
+    assert sorted(a.title for a in cap.alerts) == [f"Drop Item {n:02d}" for n in range(20, 25)]
+    assert cap.kinds() == ["new"] * 5 and monitor.state["new_pages"] == []
+    monitor.check()
+    assert len(cap.alerts) == 5
+
+
 # --- stock and price changes --------------------------------------------------------------
 def test_new_variant(store):
     monitor, cap = baselined()

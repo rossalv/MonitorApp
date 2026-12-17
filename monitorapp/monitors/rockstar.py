@@ -307,18 +307,24 @@ class RockstarMonitor(BaseMonitor):
 
     def _poll_new_pages(self, covered: set[str]) -> set[str]:
         """Load product pages that just appeared in the sitemap. A page with no product
-        data yet is announced on its own. Returns the pages loaded."""
+        data yet is announced on its own. Returns the pages loaded. Pages beyond the
+        per-check limit stay pending for the next check, so they aren't announced as
+        having no data before they were ever loaded."""
         pending: list[str] = self.state["new_pages"]
         loaded: set[str] = set()
-        while pending:
-            path = pending[0]
+        index = 0
+        while index < len(pending):
+            path = pending[index]
             found: list[str] = []
-            if path not in covered and len(loaded) < NEW_PAGES_FETCHED_PER_CHECK:
+            if path not in covered:
+                if len(loaded) >= NEW_PAGES_FETCHED_PER_CHECK:
+                    index += 1  # not loaded this check: keep it for the next one
+                    continue
                 found = self._poll_product(path)
                 loaded.add(path)
             if not found and not any(item.get("path") == path for item in self.state["items"].values()):
                 self._announce_new_page(path)
-            pending.pop(0)  # only once handled, so a check cut short retries it
+            pending.pop(index)  # only once handled, so a check cut short retries it
             self._changed = True
         return loaded
 
