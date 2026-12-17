@@ -371,9 +371,10 @@ plus certifi's), `User-Agent: MonitorApp/<version>`.
   last), then `rolled_back` with "Version X didn't start, so MonitorApp went back to Y."
   and the old version starts again (exit code 75, or a detached start). An error that
   `app.main` marks `monitorapp_not_a_start` (an attribute on the exception) is not a failed
-  start and rolls nothing back: an argparse usage error (a mistyped option, exit code 2) and
-  anything from `--pair` / `--install-update`, which can run while `pending.json` is still
-  `installed` (the app was quit before the new version started). It never loops:
+  start and rolls nothing back: anything from `--pair` / `--install-update`, which can run
+  while `pending.json` is still `installed` (the app was quit before the new version
+  started). An argparse usage error (exit code 2) still rolls back, since a new version
+  may reject the options the old one was started with (`exe_check.py` relies on this). It never loops:
   `rolled_back` is never rolled back again. It fsyncs each `pending.json` it writes (and
   its folder, except on Windows). A `pending.json` still `installing` or
   `restoring` at start (power cut mid-install, or a file held open by antivirus during

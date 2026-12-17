@@ -1279,10 +1279,11 @@ def test_the_crash_guard_never_loops(guarded):
     assert (guarded.root / "monitorapp" / "app.py").read_bytes() == BROKEN_APP
 
 
-def test_a_typo_or_a_job_for_the_running_copy_after_an_update_rolls_nothing_back(gh, guarded):
+def test_a_job_for_the_running_copy_after_an_update_rolls_nothing_back_but_a_usage_error_does(gh, guarded):
     """The update installed, but the app was quit before it started again: pending.json
-    stays "installed". A mistyped option (argparse exits with 2) or --pair /
-    --install-update then isn't the new version failing to start."""
+    stays "installed". --pair / --install-update then aren't the new version failing to
+    start. A usage error (argparse exits with 2) still is: a new version may reject the
+    options the old one was started with."""
     gh.zips["v1.2.0"] = guarded.zip
     install_and_wait(make_updater(guarded.root))
     # The real app as 1.2.0, so that its own argument parsing runs.
@@ -1292,12 +1293,16 @@ def test_a_typo_or_a_job_for_the_running_copy_after_an_update_rolls_nothing_back
     init.write_text(re.sub(r'__version__ = "[^"]*"', '__version__ = "1.2.0"', init.read_text("utf-8")), "utf-8")
     after = tree(guarded.root, skip=("data/",))
 
-    for args in (["--prot", "1"], ["--pair", "--install-update"], ["--pair"], ["--install-update", "v1.2.0"]):
+    for args in (["--pair"], ["--install-update", "v1.2.0"]):
         proc = run_main(guarded, *args)
         assert proc.returncode in (1, 2), proc.stdout + proc.stderr
         assert "Putting" not in proc.stdout, (args, proc.stdout)
         assert pending(guarded.root)["state"] == "installed"
         assert tree(guarded.root, skip=("data/",)) == after
+
+    proc = run_main(guarded, "--port", "not-a-number")
+    assert "Putting 1.1.0 back" in proc.stdout, proc.stdout + proc.stderr
+    assert pending(guarded.root)["state"] == "rolled_back"
 
 
 def test_a_new_version_that_exits_with_an_error_before_it_is_up_is_still_rolled_back(gh, guarded):
@@ -1960,15 +1965,16 @@ def test_the_exe_guard_leaves_other_failures_alone(exe_app, monkeypatch):
     assert started == [] and exe_app.exe.read_bytes() == NEW_EXE
 
 
-def test_the_exe_guard_leaves_a_typo_in_the_options_alone(exe_app, monkeypatch):
+def test_a_new_exe_that_rejects_the_options_swaps_the_old_one_back(exe_app, monkeypatch):
+    """What .github/scripts/exe_check.py does on Windows: a usage error is a failed start."""
     install_and_wait(exe_app.updater())
     main_mod, started = frozen_main(monkeypatch, exe_app.exe)
     monkeypatch.setattr(main_mod, "_load_app", lambda: app_mod.main)
-    with pytest.raises(SystemExit) as exc:
-        main_mod.main(["--data-dir", str(exe_app.data), "--prot", "1"])
-    assert exc.value.code == 2
-    assert started == [] and exe_app.exe.read_bytes() == NEW_EXE
-    assert upd.read_json(exe_app.data / "updates" / "pending.json", {})["state"] == "installed"
+    assert main_mod.main(["--data-dir", str(exe_app.data), "--port", "not-a-number"]) == 0
+    assert exe_app.exe.read_bytes() == OLD_EXE
+    assert (exe_app.folder / "MonitorApp.failed.exe").read_bytes() == NEW_EXE
+    assert len(started) == 1
+    assert upd.read_json(exe_app.data / "updates" / "pending.json", {})["state"] == "rolled_back"
 
 
 def test_an_exe_update_cut_off_after_the_swap_counts_as_installed(exe_app, monkeypatch):

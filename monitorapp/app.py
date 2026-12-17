@@ -375,10 +375,9 @@ def main(argv: list[str] | None = None) -> int:
     jobs.add_argument("--install-update", nargs="?", const="", default=None, metavar="VERSION",
                       help="install the newest release (or VERSION) into the running copy, then restart it")
     argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit as exc:  # a mistyped option (or --help)
-        raise _not_a_start(exc)
+    # A usage error still counts as a failed start (main.py rolls an update back): a new
+    # version may reject options the old one was started with.
+    args = parser.parse_args(argv)
 
     data_dir = (args.data_dir or default_data_dir()).resolve()
     if args.pair or args.install_update is not None:
@@ -404,9 +403,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _not_a_start(exc: BaseException) -> BaseException:
-    """Mark an error as one that isn't this version failing to start (wrong arguments, a
-    job for the running copy): main.py's crash guard then doesn't roll an update back.
-    main.py reads the mark from the exception itself, without importing monitorapp."""
+    """Mark an error as one that isn't this version failing to start (a job for the
+    running copy: --pair / --install-update): main.py's crash guard then doesn't roll an
+    update back. main.py reads the mark from the exception itself, without importing monitorapp."""
     setattr(exc, "monitorapp_not_a_start", True)
     return exc
 
