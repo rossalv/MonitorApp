@@ -95,8 +95,8 @@ That's all: the module is auto-imported and the UI builds the form from `fields`
 * `self.ctx.sleep(s)` between requests inside one check (returns early on stop),
   `self.ctx.set_status("Watching 512 products")`, `self.log(msg, level)`.
 * `self.alert(Alert(...))`: shown in Activity and sent to Discord.
-  `kind` is one of `new`, `new_variant`, `restock`, `low_stock`, `price`, `available`,
-  `sold_out`, `removed`, `info` (colours and labels in `ALERT_KINDS`). Use `fields`
+  `kind` is one of `new`, `new_variant`, `restock`, `cart_hold`, `low_stock`, `price`,
+  `available`, `sold_out`, `removed`, `info` (colours and labels in `ALERT_KINDS`). Use `fields`
   (`add_field(name, value, inline)`), `links` (`add_link(label, url)`, rendered as a
   "Links" field), `image` (thumbnail), `price`, `store`, `description`, and `content`
   (message text such as a role ping; overrides the global ping).

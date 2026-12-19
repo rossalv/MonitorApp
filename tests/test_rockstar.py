@@ -560,6 +560,134 @@ def test_low_stock_threshold_and_toggle(store):
     assert cap.alerts == []
 
 
+# --- cart holds ------------------------------------------------------------------------------
+MINUTE = 60_000
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The monitor's clock (ms), moved forward by hand: ``clock.now += 30 * MINUTE``."""
+    class Clock:
+        now = 1_797_500_000_000
+    monkeypatch.setattr(rockstar, "now_ms", lambda: Clock.now)
+    return Clock
+
+
+def flip(monitor, store, clock, sku: str, stock: int, minutes: float) -> None:
+    """Wait ``minutes``, set the SKU's stock and run a check."""
+    clock.now += int(minutes * MINUTE)
+    store.sku(sku)["stockAvailable"] = stock
+    monitor.check()
+
+
+def test_a_unit_flapping_in_and_out_of_carts_is_one_cart_hold_alert(store, clock):
+    store.sku("H-S")["stockAvailable"] = 1
+    monitor, cap = baselined()
+    flip(monitor, store, clock, "H-S", 0, 20)    # someone puts the last one in their cart
+    assert cap.alerts == []                       # sold-out alerts are off by default
+    flip(monitor, store, clock, "H-S", 1, 40)    # the hold expires: it's back
+    [alert] = cap.alerts
+    assert (alert.kind, alert.kind_label, alert.key) == ("cart_hold", "Cart hold", f"{HOODIE}:cart_hold")
+    assert alert.description == "S: USD 89.99 - 1 in stock (cart hold), was: out of stock"
+    assert field(alert, "Stock") == "2/2 in stock" and alert.image.startswith("https://")
+    assert "cart" in field(alert, "Note")
+    for _ in range(6):                            # the same unit, hour after hour
+        flip(monitor, store, clock, "H-S", 0, 25)
+        flip(monitor, store, clock, "H-S", 1, 35)
+    assert len(cap.alerts) == 1
+
+
+def test_a_cart_hold_alerts_again_after_an_hour_without_flips(store, clock):
+    store.sku("H-S")["stockAvailable"] = 1
+    monitor, cap = baselined()
+    flip(monitor, store, clock, "H-S", 0, 5)
+    flip(monitor, store, clock, "H-S", 1, 30)
+    flip(monitor, store, clock, "H-S", 0, 50)
+    flip(monitor, store, clock, "H-S", 1, 59)    # every flip restarts the hour ...
+    assert cap.kinds() == ["cart_hold"]
+    flip(monitor, store, clock, "H-S", 0, 59)
+    flip(monitor, store, clock, "H-S", 1, 61)    # ... and this one came after 61 quiet minutes
+    assert cap.kinds() == ["cart_hold", "cart_hold"]
+
+
+def test_pages_disagreeing_in_one_check_is_a_cart_hold_with_matching_numbers(store, clock):
+    store.add_to_collection("grand-theft-auto-vi-collection", merch_card(HOODIE, "buy-vice-beach-hoodie"), HOODIE)
+    store.sku("H-S")["stockAvailable"] = 0
+    monitor, cap = baselined(alert_soldout=True)
+    # New Arrivals shows the unit, the GTA VI collection (loaded seconds later) doesn't.
+    store.page_overrides["grand-theft-auto-vi-collection"] = {"H-S": {"stockAvailable": 0}}
+    flip(monitor, store, clock, "H-S", 1, 5)
+    [alert] = cap.alerts
+    assert alert.kind == "cart_hold"
+    assert alert.description == "S: USD 89.99 - 1 in stock (cart hold), was: out of stock"
+    assert field(alert, "Stock") == "2/2 in stock"
+    flip(monitor, store, clock, "H-S", 1, 1)     # still flickering: nothing new
+    store.page_overrides.clear()
+    flip(monitor, store, clock, "H-S", 0, 2)     # gone again: no sold-out noise either
+    flip(monitor, store, clock, "H-S", 1, 30)
+    assert cap.kinds() == ["cart_hold"]
+
+
+def test_sold_out_alerts_are_muted_while_a_cart_hold_flaps(store, clock):
+    store.sku("H-S")["stockAvailable"] = 1
+    monitor, cap = baselined(alert_soldout=True)
+    flip(monitor, store, clock, "H-S", 0, 5)     # a real sell-out as far as anyone can tell
+    flip(monitor, store, clock, "H-S", 1, 30)
+    for _ in range(3):
+        flip(monitor, store, clock, "H-S", 0, 20)
+        flip(monitor, store, clock, "H-S", 1, 20)
+    assert cap.kinds() == ["sold_out", "cart_hold"]
+
+
+def test_a_real_restock_gets_through_a_cart_hold_at_once(store, clock):
+    store.sku("H-S")["stockAvailable"] = 1
+    monitor, cap = baselined()
+    flip(monitor, store, clock, "H-S", 0, 5)
+    flip(monitor, store, clock, "H-S", 1, 30)
+    flip(monitor, store, clock, "H-S", 0, 10)
+    flip(monitor, store, clock, "H-S", 25, 10)
+    assert cap.kinds() == ["cart_hold", "restock"]
+    assert cap.alerts[1].description == "S: USD 89.99 - 25 left, was: out of stock"
+    assert cap.alerts[1].kind_label == "Restock"
+
+
+def test_a_small_restock_with_no_recent_stock_is_a_restock(store, clock):
+    store.sku("H-S")["stockAvailable"] = 1
+    monitor, cap = baselined()
+    flip(monitor, store, clock, "H-S", 0, 5)
+    flip(monitor, store, clock, "H-S", 1, 3 * 60)   # out of stock for three hours
+    assert cap.kinds() == ["restock"]
+    assert cap.alerts[0].description == "S: USD 89.99 - 1 left (LOW), was: out of stock"
+
+    store.sku("C-1")["stockAvailable"] = 0          # never seen in stock at all
+    monitor, cap = baselined()
+    flip(monitor, store, clock, "C-1", 2, 5)
+    assert cap.kinds() == ["restock"]
+
+
+def test_cart_hold_alerts_use_the_restock_toggle(store, clock):
+    store.sku("H-S")["stockAvailable"] = 1
+    monitor, cap = baselined(alert_restock=False)
+    flip(monitor, store, clock, "H-S", 0, 5)
+    flip(monitor, store, clock, "H-S", 1, 30)
+    assert cap.alerts == []
+
+
+def test_cart_hold_mute_survives_a_restart(store, clock):
+    store.sku("H-S")["stockAvailable"] = 1
+    monitor, cap = baselined()
+    flip(monitor, store, clock, "H-S", 0, 5)
+    flip(monitor, store, clock, "H-S", 1, 30)
+    assert cap.kinds() == ["cart_hold"]
+    flip(monitor, store, clock, "H-S", 0, 20)
+    saved = json.loads(json.dumps(monitor.state))   # what the engine writes to disk
+    monitor, cap = start(saved)
+    flip(monitor, store, clock, "H-S", 1, 20)
+    flip(monitor, store, clock, "H-S", 0, 20)
+    flip(monitor, store, clock, "H-S", 1, 20)
+    assert cap.alerts == []
+
+
 # --- filters --------------------------------------------------------------------------------
 def test_digital_items_are_ignored_unless_included(store):
     store.pages["game/buy-old-game"] = {"page": {}, "items": []}

@@ -20,6 +20,7 @@ ALERT_KINDS = {
     "new": ("New product", 0x3498DB),
     "new_variant": ("New variant", 0x9B59B6),
     "restock": ("Restock", 0x2ECC71),
+    "cart_hold": ("Cart hold", 0x1ABC9C),
     "low_stock": ("Low stock", 0xE67E22),
     "price": ("Price change", 0xF1C40F),
     "available": ("Now available", 0x2ECC71),

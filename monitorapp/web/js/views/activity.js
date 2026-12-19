@@ -11,8 +11,8 @@ import { art } from '../art.js';
 
 // Same order and names as ALERT_KINDS on the server; unknown kinds use their own color.
 const KINDS = {
-  new: 'New product', new_variant: 'New variant', restock: 'Restock', low_stock: 'Low stock', price: 'Price change',
-  available: 'Now available', sold_out: 'Sold out', removed: 'Removed', info: 'Update', test: 'Test',
+  new: 'New product', new_variant: 'New variant', restock: 'Restock', cart_hold: 'Cart hold', low_stock: 'Low stock',
+  price: 'Price change', available: 'Now available', sold_out: 'Sold out', removed: 'Removed', info: 'Update', test: 'Test',
 };
 
 export function createActivityView({ isActive }) {

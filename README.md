@@ -15,7 +15,7 @@ list, but for monitors. Dark and light mode included.
 | Store | What it watches | Alerts |
 |---|---|---|
 | **Shopify** | Any Shopify store (`/products.json`): paste one store per line to add several tasks at once. Tick **New products only** to check just the newest 250 products (one request per check) | New products, new sizes/variants, restocks, price changes, sold out, the store opening (password page removed), with one-click add-to-cart links per size |
-| **Rockstar Store** | store.rockstargames.com (collections, product pages and the sitemap) | New products, new variants, new product pages, restocks, low stock (once per dip, no repeat pings), price changes, sold out; one alert per product with every size that changed, and a store-wide sale as one message |
+| **Rockstar Store** | store.rockstargames.com (collections, product pages and the sitemap) | New products, new variants, new product pages, restocks, low stock (once per dip, no repeat pings), price changes, sold out; one alert per product with every size that changed, and a store-wide sale as one message. A last unit or two that keeps leaving and coming back as shoppers' carts hold and release it comes as one "Cart hold" alert, not a restock every hour |
 | **Website** | Any web page | Text appears (e.g. "Add to cart"), text disappears, or the page changes; password, queue and bot-check pages are skipped, not read as the page |
 
 More store types can be added as a single Python file: see [Adding a store type](docs/ARCHITECTURE.md#adding-a-store-type).

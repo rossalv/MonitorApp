@@ -74,6 +74,9 @@ class FakeRockstar:
         self.collections: dict[str, dict] = {}  # slug -> {"page": tree, "items": [itemId]}
         self.pages: dict[str, dict] = {}     # "merchandise/<slug>" -> {"page": tree, "items": [itemId]}
         self.sitemap: list[str] = []         # product page paths listed in sitemap.xml
+        # page path -> skuId -> fields that page shows differently, as when the store's
+        # pages disagree for a moment (a unit going in and out of someone's cart).
+        self.page_overrides: dict[str, dict[str, dict]] = {}
         self.fail: dict[str, list[int]] = {}  # request path -> statuses to answer first, one per request
         self.requests: list[str] = []        # request paths, in order
 
@@ -127,13 +130,14 @@ class FakeRockstar:
             entry = self.collections.get(page_path) or self.pages.get(page_path)
             if build_id != self.build_id or entry is None:
                 return 404, {"Content-Type": "application/json"}, b'{"notFound":true}'
-            return self._json({"pageProps": self._props(entry), "__N_SSG": True})
+            return self._json({"pageProps": self._props(entry, self.page_overrides.get(page_path, {})),
+                               "__N_SSG": True})
         return 404, {"Content-Type": "text/html"}, b"<h1>404</h1>"
 
-    def _props(self, entry: dict) -> dict:
+    def _props(self, entry: dict, overrides: dict[str, dict]) -> dict:
         skus: dict[str, list] = {}
         for item_id in entry["items"]:
-            found = [dict(s) for s in self.skus.values() if s["itemId"] == item_id]
+            found = [{**s, **overrides.get(s["skuId"], {})} for s in self.skus.values() if s["itemId"] == item_id]
             if found:
                 skus[item_id] = found
         return {"page": entry["page"], "skus": skus, "profile": None, "appSettings": {}}

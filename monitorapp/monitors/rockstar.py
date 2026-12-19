@@ -56,24 +56,35 @@ SUMMARY_LISTED = 20                # products named in that one alert
 MAX_SKU_LINES = 30                 # sizes/editions listed in one alert before "… +N more"
 BASELINE_SITEMAP_TRIES = 3         # checks the baseline waits for the sitemap before finishing without it
 PRODUCT_PAGE_TYPES = {"MerchandiseProductDetailPage": "merchandise", "ProductDetailPage": "game"}
+# Cart holds: a unit someone has in their cart leaves the stock count and comes back
+# when the hold expires, so one last unit can look sold out and restocked every hour.
+# A size back with this few units is a cart hold if it was in stock in the last
+# CART_HOLD_RECENT_MS, or the pages of one check disagreed about it. One alert is sent;
+# more for that size wait until it has gone CART_HOLD_QUIET_MS without flipping.
+CART_HOLD_MAX_UNITS = 2
+CART_HOLD_RECENT_MS = 2 * 3600_000
+CART_HOLD_QUIET_MS = 3600_000
+CART_HOLD_NOTE = ("Probably a unit released from someone's cart. More of these for this size are muted "
+                  "until it stays put for an hour; a real restock still comes through.")
 
 # Which toggle turns each event on or off. A new sitemap page is sent as kind "new"
-# but has its own toggle.
+# but has its own toggle; a cart hold goes with restocks.
 EVENT_TOGGLES = {
     "new": "alert_new",
     "new_variant": "alert_variant",
     "new_page": "alert_new_page",
     "restock": "alert_restock",
+    "cart_hold": "alert_restock",
     "low_stock": "alert_low_stock",
     "price": "alert_price",
     "sold_out": "alert_soldout",
 }
 # SKU alerts that carry a thumbnail; price and sold-out alerts go without, as in the
 # original monitor. New-product alerts always have one.
-SKU_IMAGE_KINDS = {"new_variant", "restock", "low_stock"}
+SKU_IMAGE_KINDS = {"new_variant", "restock", "cart_hold", "low_stock"}
 # SKU changes are sent grouped (one alert per product and kind) in this order, so the
 # per-check limit never holds back a restock for the sake of a price change.
-SKU_ALERT_ORDER = ("new_variant", "restock", "low_stock", "price", "sold_out")
+SKU_ALERT_ORDER = ("new_variant", "restock", "cart_hold", "low_stock", "price", "sold_out")
 
 _BUILD_ID_RE = re.compile(rb'"buildId"\s*:\s*"([^"]+)"')
 _LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>")
@@ -179,8 +190,11 @@ class RockstarMonitor(BaseMonitor):
         self.rearm_above = max(2 * self.threshold, self.threshold + 10)
         self.include_digital = bool(self.opts["include_digital"])
         self.keywords = KeywordFilter.parse(self.opts["keywords"])
+        # ``last_in``: skuId -> when a size was last seen in stock before it went out (ms).
+        # ``cart_holds``: skuId -> last flip of a size whose cart-hold alert was sent; more
+        # wait until CART_HOLD_QUIET_MS have passed since. Both are pruned as they expire.
         for key, empty in (("skus", {}), ("items", {}), ("sitemap", []), ("fresh_paths", []),
-                           ("new_pages", []), ("low_alerted", {})):
+                           ("new_pages", []), ("low_alerted", {}), ("last_in", {}), ("cart_holds", {})):
             self.state.setdefault(key, empty)
         self._last_request = 0.0
         self._gone: dict[str, str] = {}      # page path -> buildId it was a 404 under
@@ -194,6 +208,10 @@ class RockstarMonitor(BaseMonitor):
         # SKU changes found this check, sent together at its end: (item id, kind) ->
         # {"name": product name, "events": [(snapshot, detail line)]}
         self._pending: dict[tuple[str, str], dict] = {}
+        # Watched SKUs seen this check: skuId -> {"start": snapshot before the check,
+        # "in"/"out": some page showed it buyable / not, "product": name}. Restocks and
+        # sell-outs are decided from these once every page is in.
+        self._seen: dict[str, dict] = {}
 
     @property
     def baseline(self) -> bool:
@@ -206,10 +224,12 @@ class RockstarMonitor(BaseMonitor):
         self._changed = False
         self._sent = self._suppressed = 0
         self._pending = {}
+        self._seen = {}
         try:
             self._check()
         finally:
             # Also when the check failed half-way: what it found is already saved as seen.
+            self._settle_stock()
             self._flush_pending()
             if self._suppressed:
                 self.log(f"{self._suppressed} more changes were found in this check but not sent, to avoid "
@@ -490,24 +510,33 @@ class RockstarMonitor(BaseMonitor):
             return
         known = self.state["skus"]
         old = known.get(sku_id)
+        watched = (not self.baseline and (new["physical"] or self.include_digital)
+                   and self.keywords.matches(product, new["title"]))
+        if watched and old is not None:
+            seen = self._seen.setdefault(sku_id, {"start": old, "in": False, "out": False})
+            seen["product"] = product
+            if available(new):
+                seen["in"] = True
+            else:
+                seen["out"] = True
+                if seen["in"]:
+                    # An earlier page of this check showed it buyable: the store's pages
+                    # disagree for a moment (a unit going in or out of a cart). The buyable
+                    # reading stands until the next check, so an alert's sizes and its
+                    # "in stock" count tell the same story.
+                    return
         if old != new:
             known[sku_id] = new
             self._changed = True
-        if self.baseline or (not new["physical"] and not self.include_digital):
-            return
-        if not self.keywords.matches(product, new["title"]):
+        if not watched:
             return
         money = _money(new["cur"], new["price"])
         if old is None:
             if new["item"] not in self._new_items:  # a whole new product was announced instead
                 self._queue("new_variant", new, f"{money} - {stock_label(new, self.threshold)}", product)
             return
+        # Restocks and sell-outs are decided in _settle_stock, once every page is in.
         was, is_now = available(old), available(new)
-        if is_now and not was:
-            self._queue("restock", new, f"{money} - {stock_label(new, self.threshold)}, was: {self._status(old)}",
-                        product)
-        elif was and not is_now:
-            self._queue("sold_out", new, self._status(new), product)
         self._track_low_stock(sku_id, old, new, was and is_now, product)
         old_price, new_price = _num(old.get("price")), _num(new["price"])
         # A size that can't be bought before or after the change is no news.
@@ -537,6 +566,53 @@ class RockstarMonitor(BaseMonitor):
             self._changed = True
             self._queue("low_stock", new,
                         f"{stock_label(new, self.threshold)}, was: {stock_label(old, self.threshold)}", product)
+
+    def _settle_stock(self) -> None:
+        """Restocks and sell-outs of this check, once every page is in. A size back with a
+        unit or two that was in stock lately, or that the pages disagreed about, is a cart
+        hold: one alert, then quiet until the size stops flipping for CART_HOLD_QUIET_MS.
+        Sell-outs while that mute runs are kept quiet as well."""
+        seen_now, self._seen = self._seen, {}
+        now = now_ms()
+        last_in: dict = self.state["last_in"]
+        holds: dict = self.state["cart_holds"]
+        for sku_id, seen in seen_now.items():
+            new = self.state["skus"].get(sku_id)
+            if new is None:
+                continue
+            old, product = seen["start"], seen["product"]
+            was, is_now = available(old), available(new)
+            disagreed = seen["in"] and seen["out"]
+            if was == is_now and not disagreed:
+                continue
+            self._changed = True
+            muted = sku_id in holds and now - holds[sku_id] < CART_HOLD_QUIET_MS
+            if is_now and not was:
+                money = _money(new["cur"], new["price"])
+                stock = _count(new)
+                recent = sku_id in last_in and now - last_in[sku_id] <= CART_HOLD_RECENT_MS
+                if stock is not None and 0 < stock <= CART_HOLD_MAX_UNITS and (recent or disagreed):
+                    holds[sku_id] = now
+                    if muted:
+                        self.log(f"{new['title']} is back with {int(stock)} again, most likely another cart "
+                                 "hold: not sent")
+                    else:
+                        self._queue("cart_hold", new, f"{money} - {int(stock)} in stock (cart hold), "
+                                                      f"was: {self._status(old)}", product)
+                else:
+                    holds.pop(sku_id, None)  # a real restock ends the mute
+                    self._queue("restock", new, f"{money} - {stock_label(new, self.threshold)}, "
+                                                f"was: {self._status(old)}", product)
+                continue
+            last_in[sku_id] = now  # it was in stock this check or just before it
+            if muted:
+                holds[sku_id] = now  # every flip restarts the quiet hour
+            if was and not is_now and not muted:
+                self._queue("sold_out", new, self._status(new), product)
+        for table, keep_ms in ((last_in, CART_HOLD_RECENT_MS), (holds, CART_HOLD_QUIET_MS)):
+            for sku_id in [s for s, ts in table.items() if now - ts >= keep_ms]:
+                del table[sku_id]
+                self._changed = True
 
     def _status(self, snap: dict) -> str:
         """Stock label that does not call a hidden or unbuyable item "in stock"."""
@@ -623,6 +699,8 @@ class RockstarMonitor(BaseMonitor):
             alert.image = _image_url(snaps[0]["img"])
         alert.add_field("Stock", self._item_stock(item_id))
         alert.add_field("Platform", ", ".join(dict.fromkeys(p for p in map(_platform, snaps) if p)))
+        if kind == "cart_hold":
+            alert.add_field("Note", CART_HOLD_NOTE, inline=False)
         return alert
 
     def _price_summary(self, groups: list[tuple[str, dict]]) -> Alert:
