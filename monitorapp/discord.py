@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Callable
 
+from . import __version__
 from .monitors.base import Alert
 from .util import now_ms, truncate
 
@@ -66,7 +67,8 @@ def build_payload(alert: Alert, *, task_name: str = "", username: str = "", avat
     fields.extend(_link_fields(alert.links))
     if fields:
         embed["fields"] = fields[:25]
-    footer = alert.footer or (f"MonitorApp · {task_name}" if task_name else "MonitorApp")
+    # The version tells apart two MonitorApp copies posting to the same channel.
+    footer = " · ".join(x for x in (f"MonitorApp {__version__}", alert.footer or task_name) if x)
     embed["footer"] = {"text": truncate(footer, 2048)}
     _fit_embed(embed)
 

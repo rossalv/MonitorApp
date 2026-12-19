@@ -299,7 +299,7 @@ def test_build_payload_maps_an_alert_to_an_embed():
         {"name": "\u200b", "value": "\u200b", "inline": True},  # Discord rejects empty names/values
         {"name": "Links", "value": "[Product](https://kith.com/p)", "inline": False},
     ]
-    assert embed["footer"] == {"text": "MonitorApp · Kith task"}
+    assert embed["footer"] == {"text": f"MonitorApp {__version__} · Kith task"}
     assert datetime.fromisoformat(embed["timestamp"]).tzinfo is not None
     assert payload["username"] == "Bot" and payload["avatar_url"] == "https://img.test/a.png"
     assert "content" not in payload and payload["allowed_mentions"] == {"parse": []}
@@ -309,7 +309,7 @@ def test_build_payload_minimal_alert():
     payload = build_payload(Alert(kind="sold_out", title=""))
     embed = payload["embeds"][0]
     assert embed["title"] == "Sold out"
-    assert embed["footer"] == {"text": "MonitorApp"}
+    assert embed["footer"] == {"text": f"MonitorApp {__version__}"}
     assert not {"url", "description", "thumbnail", "fields"} & set(embed)
     assert "username" not in payload and "avatar_url" not in payload
     assert build_payload(Alert(kind="custom", title="x", color=0x123456))["embeds"][0]["color"] == 0x123456
@@ -328,7 +328,18 @@ def test_build_payload_truncates_to_discord_limits():
     assert [len(f["value"]) for f in embed["fields"]] == [1024, 1024]
     assert len(embed["fields"][1]["name"]) == 256
     assert len(embed["footer"]["text"]) == 2048
+    assert embed["footer"]["text"].startswith(f"MonitorApp {__version__} · FFF")
     assert len(payload["username"]) == 80 and len(payload["content"]) == 2000
+
+
+def test_every_footer_names_the_version_that_sent_it():
+    # Two MonitorApp copies posting to one channel can be told apart by the footer.
+    assert __version__ and __version__ in build_payload(Alert(kind="new", title="x"))["embeds"][0]["footer"]["text"]
+    task = build_payload(Alert(kind="new", title="x"), task_name="Rockstar Store · store.rockstargames.com")
+    assert task["embeds"][0]["footer"] == {
+        "text": f"MonitorApp {__version__} · Rockstar Store · store.rockstargames.com"}
+    custom = build_payload(Alert(kind="new", title="x", footer="Custom"), task_name="ignored")
+    assert custom["embeds"][0]["footer"] == {"text": f"MonitorApp {__version__} · Custom"}
 
 
 def test_links_are_packed_into_few_fields_of_at_most_1024_chars():
@@ -1455,7 +1466,7 @@ def test_alerts_reach_the_discord_webhook(eng, fake_discord):
     assert embed["title"] == "Item item-1" and embed["url"] == "https://store.test/item"
     assert embed["author"] == {"name": "Restock · item-1"}
     assert embed["fields"] == [{"name": "Price", "value": "$10", "inline": True}]
-    assert embed["footer"] == {"text": "MonitorApp · Dummy · item-1"}
+    assert embed["footer"] == {"text": f"MonitorApp {__version__} · Dummy · item-1"}
     assert payload["username"] == "Bot" and payload["content"] == "@here"
     assert payload["allowed_mentions"]["parse"]
     assert not [m for m in task_logs(eng, tid) if "No Discord webhook" in m]
