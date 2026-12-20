@@ -78,7 +78,7 @@ def test_defaults_metadata_and_task_label():
     cfg = ShopifyMonitor.validate({"url": "https://www.kith.com/collections/new"})
     assert cfg["alert_new"] and cfg["alert_variant"] and cfg["alert_restock"]
     assert not cfg["alert_price"] and not cfg["alert_soldout"] and not cfg["cache_buster"]
-    assert cfg["new_only"] is False
+    assert cfg["new_only"] is False and cfg["first_page_only"] is False
     assert (cfg["max_alerts"], cfg["full_scan_every"], cfg["page_delay_ms"]) == (25, 1, 1000)
     assert ShopifyMonitor.target_label(cfg) == "kith.com"
     assert ShopifyMonitor.default_task_name(cfg) == "Shopify · kith.com"
@@ -90,11 +90,17 @@ def test_defaults_metadata_and_task_label():
     advanced = {f["key"] for f in meta["fields"] if f["advanced"]}
     assert advanced == {"endpoint", "ping", "atc_links", "max_alerts", "full_scan_every", "page_delay_ms",
                         "cache_buster"}
-    # "New products only" greys out the options it makes moot.
-    greyed = {f["key"] for f in meta["fields"] if f.get("disabled_by") == "new_only"}
-    assert greyed == {"alert_variant", "alert_restock", "alert_price", "alert_soldout", "full_scan_every",
-                      "page_delay_ms"}
-    assert all("disabled_by" not in f for f in meta["fields"] if f["key"] not in greyed)
+    # "New products only" greys out the options it makes moot; "First page only" keeps the
+    # alert toggles but greys out the paging options, which only apply to full scans.
+    disabled_by = {f["key"]: f["disabled_by"] for f in meta["fields"] if "disabled_by" in f}
+    assert disabled_by == {
+        "first_page_only": "new_only",
+        "alert_variant": "new_only", "alert_restock": "new_only", "alert_price": "new_only",
+        "alert_soldout": "new_only",
+        "full_scan_every": ["new_only", "first_page_only"], "page_delay_ms": ["new_only", "first_page_only"],
+    }
+    keys = [f["key"] for f in meta["fields"]]
+    assert keys.index("first_page_only") == keys.index("new_only") + 1  # the two modes sit together
 
 
 # --- store name ----------------------------------------------------------------------------
@@ -699,6 +705,184 @@ def test_new_products_only_forgets_products_off_page_one_after_30_days():
         monitor.state["products"]["250"]["last_seen_ms"] -= FORGET_MISSING_AFTER_MS + 1
         monitor.check()
     assert "250" not in monitor.state["products"] and len(monitor.state["products"]) == 250
+
+
+# --- first page only -------------------------------------------------------------------------
+def page_numbers(store: FakeShopify) -> list[str]:
+    return [q["page"] for q in store.feed_requests()]
+
+
+def test_first_page_only_reads_only_page_one_every_time_the_first_check_included():
+    store = FakeShopify([make_product(i) for i in range(1, 601)])
+    with serve(store.handle) as base:
+        monitor, cap = start(base, first_page_only=True)
+        assert any(msg.startswith("First page only: checking the newest 250") and "not seen" in msg
+                   for _, msg in cap.logs)
+        monitor.check()
+        assert page_numbers(store) == ["1"]
+        assert len(monitor.state["products"]) == 250 and cap.alerts == []
+        assert ("info", "Recorded the newest 250 products — watching them for changes and for new products") \
+            in cap.logs
+        assert any("First scan: recording the newest products" in msg for _, msg in cap.logs)
+        assert cap.status == "Watching Mock & Co for new products and restocks · newest 250 checked each time"
+        monitor.check()
+        monitor.check()
+    assert page_numbers(store) == ["1", "1", "1"]
+    assert cap.alerts == []
+
+
+def test_first_page_only_alerts_restocks_new_sizes_and_new_products_on_page_one():
+    store = FakeShopify([make_product(1, available=False), make_product(2)])
+    with serve(store.handle) as base:
+        monitor, cap = start(base, first_page_only=True)
+        monitor.check()
+        store.product(1)["variants"][1]["available"] = True                                  # restock
+        store.product(2)["variants"].append({"id": 299, "title": "11", "available": True, "price": "150.00"})
+        store.products.insert(0, make_product(3, "Fresh Drop"))                               # new product
+        monitor.check()
+        assert sorted((a.kind, a.title) for a in cap.alerts) == [
+            ("new", "Fresh Drop"), ("new_variant", "Air Test 2"), ("restock", "Air Test 1")]
+        assert field(next(a for a in cap.alerts if a.kind == "restock"), "Restocked")["value"].startswith("[9]")
+        cap.clear()
+        monitor.check()
+    assert cap.alerts == []  # each change is alerted once
+
+
+def test_first_page_only_price_and_sold_out_follow_their_toggles():
+    store = FakeShopify([make_product(1), make_product(2)])
+    with serve(store.handle) as base:
+        off, cap_off = start(base, first_page_only=True)
+        on, cap_on = start(base, first_page_only=True, alert_price=True, alert_soldout=True)
+        off.check()
+        on.check()
+        for v in store.product(1)["variants"]:
+            v["price"] = "99.00"
+        for v in store.product(2)["variants"]:
+            v["available"] = False
+        off.check()
+        on.check()
+    assert cap_off.alerts == []
+    assert sorted(cap_on.kinds()) == ["price", "sold_out"]
+
+
+def test_first_page_only_product_that_slides_off_page_one_and_returns_unchanged_is_quiet():
+    store = FakeShopify([make_product(i) for i in range(1, 251)])
+    with serve(store.handle) as base:
+        monitor, cap = start(base, first_page_only=True, alert_price=True, alert_soldout=True)
+        monitor.check()
+        newer = [make_product(9000 + i, f"Drop {i}") for i in range(5)]
+        store.products[:0] = newer   # pushes 246-250 down to page 2
+        monitor.check()
+        assert sorted(a.title for a in cap.alerts) == [f"Drop {i}" for i in range(5)]
+        assert cap.kinds() == ["new"] * 5  # nothing for the products pushed off page 1
+        # Off page 1 they are remembered with what the comparison needs, not forgotten.
+        assert set(monitor.state["products"]["250"]) == {"variants", "last_seen_ms"}
+        cap.clear()
+        monitor.check()
+        assert cap.alerts == []
+        del store.products[:5]       # the drop is pulled: 246-250 come back unchanged
+        monitor.check()
+        assert cap.alerts == []
+        assert monitor.state["products"]["250"]["title"] == "Air Test 250"  # full snapshot again
+    assert page_numbers(store) == ["1"] * 4
+
+
+def test_first_page_only_returning_product_is_compared_with_how_it_was_last_seen():
+    store = FakeShopify([make_product(i) for i in range(1, 251)])
+    store.product(250)["variants"][0]["available"] = False   # size 8 sold out when last seen
+    store.product(249)["variants"][0]["available"] = False   # stays sold out
+    with serve(store.handle) as base:
+        monitor, cap = start(base, first_page_only=True, alert_soldout=True)
+        monitor.check()
+        store.products[:0] = [make_product(9000 + i) for i in range(2)]  # 249 and 250 slide off page 1
+        monitor.check()
+        cap.clear()
+        # Long gone (past the 30 days "New products only" keeps products for): still remembered.
+        monitor.state["products"]["250"]["last_seen_ms"] -= FORGET_MISSING_AFTER_MS * 3
+        store.product(250)["variants"][0]["available"] = True     # restocked while off page 1
+        del store.products[:2]
+        monitor.check()
+        assert [(a.kind, a.title) for a in cap.alerts] == [("restock", "Air Test 250")]
+        assert field(cap.alerts[0], "Restocked")["value"].startswith("[8]")
+        cap.clear()
+        monitor.check()
+    assert cap.alerts == []
+
+
+def test_first_page_only_never_reports_a_product_off_page_one_as_sold_out():
+    store = FakeShopify([make_product(i) for i in range(1, 251)])
+    with serve(store.handle) as base:
+        monitor, cap = start(base, first_page_only=True, alert_soldout=True)
+        monitor.check()
+        store.products.insert(0, make_product(9000))
+        for _ in range(3):
+            monitor.check()
+        # Not even when the store lists fewer products and page 1 is no longer full.
+        store.products = store.products[:100]
+        monitor.check()
+    assert cap.kinds() == ["new"]
+    assert not any("missing_since" in snap for snap in monitor.state["products"].values())
+    assert len(monitor.state["products"]) == 251
+
+
+def test_first_page_only_forgets_the_longest_unseen_products_beyond_the_cap(monkeypatch):
+    monkeypatch.setattr(shopify, "FIRST_PAGE_REMEMBER_MAX", 255)
+    clock = iter(range(1_000_000, 2_000_000, 1000))
+    monkeypatch.setattr(shopify, "now_ms", lambda: next(clock))  # one tick per call: no ties
+    store = FakeShopify([make_product(i) for i in range(1, 251)])
+    with serve(store.handle) as base:
+        monitor, _ = start(base, first_page_only=True)
+        monitor.check()
+        for i in range(10):          # ten checks, each pushing one more product off page 1
+            store.products.insert(0, make_product(9000 + i))
+            monitor.check()
+    known = monitor.state["products"]
+    assert len(known) == 255
+    # Page 1 is always kept; of the ten that slid off (250 first, 241 last), the five seen
+    # least recently are gone.
+    assert all(str(p["id"]) in known for p in store.products[:250])
+    assert [pid for pid in map(str, range(241, 251)) if pid in known] == ["241", "242", "243", "244", "245"]
+
+
+def test_saved_configs_without_the_new_key_behave_as_before():
+    # Tasks saved by older versions reach the monitor as stored: no first_page_only key.
+    store = FakeShopify([make_product(i) for i in range(1, 601)])
+    store.product(1)["variants"][0]["available"] = False
+    with serve(store.handle) as base:
+        new_only_ctx, new_only_cap = make_ctx({"url": base, "new_only": True})
+        full_ctx, full_cap = make_ctx({"url": base, "new_only": False, "page_delay_ms": 0})
+        bare_ctx, bare_cap = make_ctx({"url": base, "page_delay_ms": 0})
+        monitors = [ShopifyMonitor(ctx) for ctx in (new_only_ctx, full_ctx, bare_ctx)]
+        pages = []
+        for monitor in monitors:
+            monitor.setup()
+            before = len(store.feed_requests())
+            monitor.check()
+            pages.append(len(store.feed_requests()) - before)
+        store.product(1)["variants"][0]["available"] = True   # a restock on page 1
+        store.product(599)["variants"].append({"id": 59999, "title": "12", "available": True, "price": "1"})
+        for monitor in monitors:
+            monitor.check()
+    assert pages == [1, 3, 3]
+    assert [m.new_only for m in monitors] == [True, False, False]
+    assert not any(m.first_page_only for m in monitors)
+    assert new_only_cap.alerts == []
+    assert full_cap.kinds() == bare_cap.kinds() == ["restock", "new_variant"]
+    # Validating an old config (as editing the task does) adds the key switched off.
+    assert ShopifyMonitor.validate({"url": "kith.com", "new_only": True})["first_page_only"] is False
+
+
+def test_new_products_only_wins_when_both_modes_are_on():
+    store = FakeShopify([make_product(1, available=False)])
+    with serve(store.handle) as base:
+        monitor, cap = start(base, new_only=True, first_page_only=True)
+        monitor.check()
+        store.product(1)["variants"][0]["available"] = True
+        store.products.insert(0, make_product(2))
+        monitor.check()
+    assert monitor.new_only and not monitor.first_page_only
+    assert cap.kinds() == ["new"]
+    assert cap.status.startswith("Watching Mock & Co for new products · newest")
 
 
 def test_max_alerts_caps_one_check_and_says_how_many_were_skipped():

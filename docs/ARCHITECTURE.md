@@ -499,7 +499,8 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
              "options": [{"value": "x", "label": "X"}], "min": 1, "max": 10,
              "disabled_by": "new_only"}]}
 // Field.kind: text | url | textarea | number | toggle | select | keywords | password
-// Field.disabled_by (optional): key of a toggle that greys this field out while it is on
+// Field.disabled_by (optional): key of a toggle that greys this field out while it is on,
+//   or a list of toggle keys (greyed while any of them is on), e.g. ["new_only", "first_page_only"]
 
 // TaskView
 {"id": "t_ab12cd34ef", "type": "shopify", "type_name": "Shopify", "color": "#95BF47", "icon": "bag",

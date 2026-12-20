@@ -51,9 +51,10 @@ class Field:
     max: float | None = None
     multi: bool = False
     advanced: bool = False  # tucked under "Advanced" in the form
-    # Key of a toggle that makes this field not apply while it is on: the form greys
-    # this field out (its value is kept, so turning the toggle off restores it).
-    disabled_by: str | None = None
+    # Key of a toggle (or a list of toggle keys) that makes this field not apply while it
+    # is on (while any of them is on): the form greys this field out (its value is kept,
+    # so turning the toggle off restores it).
+    disabled_by: str | list[str] | None = None
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}

@@ -87,6 +87,14 @@ The Edge/Chrome app window now opens with a title bar in the app's background co
   draw the title bar inside the app (drag area, minimise / maximise / close), like
   Discord or Spotify, so it matches dark and light exactly and changes at once.
 
+### [x] Shopify "one page" mode (the "First page only" toggle)
+
+A third Shopify mode alongside full scan and "New products only": check only the
+first page of the feed each time (fast, like New products only) but still alert on
+**new products and restocks** (and new sizes) for the products on that page, instead
+of new products only. Useful for drops where the new stock sits at the top of the
+store. Asked for by Ross, 20 Dec 2026 (Unheardof drop).
+
 ## Ideas to consider
 
 Suggestions that came up while building the app; delete any you don't want.

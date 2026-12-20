@@ -157,21 +157,22 @@ function setDisabled(el, off) {
 
 /**
  * Grey out fields whose `disabled_by` toggle is on (e.g. Shopify's "New products only"
- * makes the restock toggles moot). Their values are kept and still sent, so turning
- * the toggle off again brings them back as they were.
+ * makes the restock toggles moot). `disabled_by` is one toggle key or a list of them:
+ * the field is greyed while any of them is on. Values are kept and still sent, so
+ * turning the toggle off again brings them back as they were.
  */
 export function linkDisabledFields(controls) {
   for (const c of controls) {
-    const owner = c.field.disabled_by && controls.find((o) => o.isToggle && o.field.key === c.field.disabled_by);
-    if (!owner) continue;
-    const note = `Doesn't apply while “${owner.field.label}” is on`;
+    const keys = [].concat(c.field.disabled_by || []);
+    const owners = controls.filter((o) => o.isToggle && keys.includes(o.field.key));
+    if (!owners.length) continue;
     const update = () => {
-      const off = Boolean(owner.get());
-      c.setDisabled(off);
-      if (off) c.el.title = note;
+      const on = owners.find((o) => Boolean(o.get()));
+      c.setDisabled(Boolean(on));
+      if (on) c.el.title = `Doesn't apply while “${on.field.label}” is on`;
       else c.el.removeAttribute('title');
     };
-    owner.el.addEventListener('change', update);
+    for (const owner of owners) owner.el.addEventListener('change', update);
     update();
   }
 }
