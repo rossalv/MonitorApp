@@ -25,8 +25,8 @@ cloud sessions can't create releases or push tags, and the workflow doesn't need
 5. Once they agree, push the branch to main (fast-forward only), for example
    `git push origin HEAD:main`.
 6. The workflow sees the new version, runs the tests, checks the release zip the way the
-   updater will, and publishes release `v<version>` on that commit. Follow it with
-   `gh api repos/rossalv/MonitorApp/actions/runs?branch=main&per_page=3` and tell the user
+   updater will, builds and checks MonitorApp.exe, and publishes release `v<version>` on that commit. Follow it with
+   `gh api 'repos/rossalv/MonitorApp/actions/runs?branch=main&per_page=3'` and tell the user
    whether it published (or why it didn't). If it fails, fix the cause on the branch and
    push to main again (with the user's OK): a version that already has a release is skipped.
 
