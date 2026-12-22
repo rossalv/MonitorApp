@@ -13,6 +13,10 @@
     --page-pad: 16px;
     --tabbar-h: 58px;
     --safe-bottom: env(safe-area-inset-bottom, 0px);
+    /* Opened from another Home Screen web app, iOS stretches the page under the clock just after it
+       loads, and 100dvh can miss that strip. The top inset is 0 everywhere else, so this is 100dvh there. */
+    --safe-top: env(safe-area-inset-top, 0px);
+    --app-h: min(100vh, calc(100dvh + var(--safe-top)));
   }
 
   body { font-size: 14px; }
@@ -22,7 +26,8 @@
     display: flex;
     flex-direction: column;
     height: 100vh;
-    height: 100dvh;
+    height: var(--app-h);
+    padding-top: var(--safe-top);
   }
   .main {
     flex: 1;
@@ -276,7 +281,7 @@
     transform: translateY(24px);
   }
   .modal-sm { max-width: none; }
-  .modal-md, .modal-lg { height: 100dvh; max-height: 100dvh; border-radius: 0; border: 0; }
+  .modal-md, .modal-lg { height: var(--app-h); max-height: var(--app-h); border-radius: 0; border: 0; }
   .modal-header { padding: max(14px, env(safe-area-inset-top, 0px)) 10px 12px 16px; align-items: center; }
   .modal-title { font-size: 18px; }
   .modal-close { margin: 0; }
