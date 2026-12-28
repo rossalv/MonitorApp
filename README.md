@@ -26,6 +26,7 @@ More store types can be added as a single Python file: see [Adding a store type]
 - **Discord**: one default webhook, optional per-task webhooks, bot name/avatar, and an optional ping such as `@everyone` or `<@&ROLE_ID>`. Alerts are queued and sent within Discord's rate limits, and retried for up to an hour while Discord is down. If Discord refuses them (for example, the webhook was deleted), the Tasks page says so and Activity marks the alerts it missed.
 - **Proxies**: named proxy lists (`host:port`, `host:port:user:pass`, `http://user:pass@host:port`, `socks5://…`), rotated per request with failing proxies benched for a minute, plus a built-in proxy tester.
 - **Activity**: every alert with its image, price, sizes and links, filterable, even without Discord set up.
+- **Auto-buy once**: a Shopify task can send [one quick task to Valor](#auto-buy-once-valor) the first time a chosen size comes in stock, then never again until you allow it. Off until you set it up.
 - **Logs**: live, filterable console for every task.
 - **Phone access**: control everything from your phone's browser (tasks, alerts, logs, settings) over your home Wi-Fi, or from anywhere with Tailscale, while the monitors keep running on the PC. Off until you turn it on; only phones you pair with a one-time QR code get in.
 - **Survives restarts**: tasks, settings and what each monitor has already seen are saved, so a restart never re-pings old products, and running tasks resume. Alerts still on their way to Discord when you quit are sent on the next start.
@@ -114,7 +115,9 @@ access** (or see the Linux section below) so only your tailnet can reach the pho
 - Only paired phones can see or change anything. Remove phones you no longer use in
   **Settings → Phone access → Paired phones** (a phone can also sign itself out in its own
   Settings).
-- Turning phone access on or off, pairing and quitting can only be done on the PC.
+- Turning phone access on or off, pairing, changing the Valor address and quitting can only be
+  done on the PC. A paired phone can choose what a task auto-buys and allow another buy, so only
+  pair phones you would trust with that.
 - **Tailscale only** makes MonitorApp refuse every connection that doesn't come over
   Tailscale, even from your own Wi-Fi.
 
@@ -169,6 +172,40 @@ Serve it over https through Tailscale instead (once; it stays on after a reboot)
 Phone access must stay on (port 8676): Tailscale passes the phones' requests on to it, and
 **Tailscale only** still checks that they come from your tailnet.
 
+## Auto-buy once (Valor)
+
+A Shopify task can buy one item for you, once, if you use the checkout bot Valor. The first time
+the size you chose comes in stock, MonitorApp sends Valor one quick task for it. Then the item is
+locked: restocks still alert, but nothing more is bought until you allow it.
+
+**This can spend real money.** One quick task can start several checkouts, so set Valor to
+**1 profile and 1 checkout task** and use a **low-limit card**.
+
+1. On the computer running MonitorApp, open **Settings → Auto-buy** and paste your Valor quick
+   task link in **Valor address** (only `http://<computer>:<port>` is kept). Empty means off.
+2. In a Shopify task, turn on **Auto-buy once** and fill in **Item to buy**: a product link with
+   `?variant=` in it, a cart link ending in `:1`, or the variant id. A plain product link works if
+   the product has only one size.
+3. Keep Valor open, with the store in its list.
+
+Good to know:
+
+- It buys on the task's own New product, New size and Restock alerts, so leave **Restocks** on.
+  An item that is already in stock when the task starts isn't bought: it must sell out and come
+  back first.
+- It tries once and never again by itself, even if Valor was closed or didn't answer. Activity
+  and Discord tell you how it went. **Quick task sent to Valor** doesn't mean it's bought:
+  MonitorApp can't see the checkout.
+- **Settings → Auto-buy** lists the locked items. Check Valor, then press **Allow another buy**
+  to allow one more, at the next restock.
+- Each copy of MonitorApp keeps its own list. If you run two copies, use auto-buy in only one.
+- On a server without a screen, set the address like this:
+  ```
+  curl -s -X PUT http://127.0.0.1:8686/api/settings -H 'X-MonitorApp: 1' \
+    -H 'Origin: http://127.0.0.1:8686' -H 'Content-Type: application/json' \
+    -d '{"valor_url": "http://192.168.1.50:PORT"}'
+  ```
+
 ## Tips
 
 - **Only care about new drops?** Tick **New products only (faster)** on a Shopify task. Each
@@ -220,7 +257,7 @@ goes back to the old one by itself.
 
 Everything lives in the `data/` folder next to `main.py` (or `MonitorApp.exe`): `settings.json` (includes your
 webhook), `tasks.json`, `proxies.json`, `alerts.json`, `state/` (what each task has
-seen), `devices.json` (paired phones; it never holds anything a phone could sign in with),
+seen), `autobuy.json` (what auto-buy already tried: deleting it unlocks every item), `devices.json` (paired phones; it never holds anything a phone could sign in with),
 `logs/monitorapp.log`, `logs/console.log` (Windows: what the console would show) and `updates/` (the files the last update replaced). To make a task
 forget what it has seen and record the store again from scratch (without alerts), open it
 and press **Reset what this task has seen**.

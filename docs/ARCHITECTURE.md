@@ -17,6 +17,7 @@ monitorapp/
   phone_guard.py            refuses a phone's URLs and proxies that point at this computer
   updater.py                in-app updates: GitHub release check, download, checks, install, restart
   storage.py                JSON files in data/ (settings, tasks, proxies, alerts, state/)
+  autobuy.py                auto-buy once: the lock per item (data/autobuy.json) and the one request to Valor
   events.py                 event bus -> SSE, in-memory log & alert history
   http.py                   HttpClient (curl_cffi or urllib), proxies, errors
   proxies.py                proxy parsing + per-task rotation with cooldowns
@@ -71,6 +72,8 @@ That's all: the module is auto-imported and the UI builds the form from `fields`
 
 * `validate(config) -> config` (classmethod): normalise input, raise `ValueError("msg")`
   to reject (the message is shown in the form). Call `super().validate(config)` first.
+* `prepare(config, http) -> config` (classmethod, optional): runs before `validate` when a
+  task is saved, for a lookup at the store that saving needs. Never called under the engine lock.
 * `setup()` once per start, `check()` once per cycle, `teardown()` once per stop. All
   run on the task's own thread. The engine sleeps `delay_ms` (+-10% jitter) between checks.
 * Raise to report a failed check: `RateLimited` / `HttpError` / `NetworkError`
@@ -96,7 +99,8 @@ That's all: the module is auto-imported and the UI builds the form from `fields`
   `self.ctx.set_status("Watching 512 products")`, `self.log(msg, level)`.
 * `self.alert(Alert(...))`: shown in Activity and sent to Discord.
   `kind` is one of `new`, `new_variant`, `restock`, `cart_hold`, `low_stock`, `price`,
-  `available`, `sold_out`, `removed`, `info` (colours and labels in `ALERT_KINDS`). Use `fields`
+  `available`, `sold_out`, `removed`, `info` (colours and labels in `ALERT_KINDS`; the engine
+  itself adds `auto_buy`). Use `fields`
   (`add_field(name, value, inline)`), `links` (`add_link(label, url)`, rendered as a
   "Links" field), `image` (thumbnail), `price`, `store`, `description`, and `content`
   (message text such as a role ping; overrides the global ping).
@@ -128,6 +132,52 @@ generation's first save overwrites it).
 State is saved at most every 5 s, right after a check that alerted, when the task
 stops, and at quit (also for a runner still stuck in a request, even one a restart is
 still waiting for; its state is copied first, since its thread may still be changing it).
+
+### Auto-buy once
+
+`autobuy.py` sends Valor (a checkout bot) one quick task when a task's chosen item comes in
+stock. It can place a real order, so every doubt ends in *not* sending.
+
+* **The request**: `GET <valor_url>/quickTask?url=https://<shop host>/cart/<variant id>:1`. The
+  inner URL is deliberately not percent-encoded, so `quick_task_path` lets through only a
+  host name and ASCII digits. `http.client` directly: no proxies (a task's or the
+  environment's), no redirects, no retries (`auto_open = 0`), 5 s to connect and 10 s in all
+  for the answer (a timer hangs up, since a socket timeout starts over with every byte).
+* **The trigger** (`shopify.py`): `_diff` notes when the chosen variant itself is available in a
+  `new`, `new_variant` or `restock` change that the task alerts on (its switches and keywords
+  apply; *Max alerts per check* doesn't), and `_send` hands a `BuyItem` to `ctx.auto_buy` after
+  the alerts. The first check only records, so it never triggers; it logs what auto-buy is
+  waiting for. When a store with + keywords opens, its products are alerted as new, and that
+  counts; the "store is open" alert itself doesn't.
+* **The lock**: `data/autobuy.json`, `{"version": 1, "locks": {"<host without www.>/<variant id>": {...}}}`,
+  for all tasks together and apart from their state, which edits, resets and deletes wipe.
+  It is written with outcome `sending` (temp file, fsync, replace, fsync of the folder)
+  **before** Valor is asked, under one lock, so racing tasks send one request. If it can't be
+  saved, nothing is sent and an alert says so. A file that can't be read or isn't exactly
+  what the app writes also stops every purchase; unlike other data files it is never moved
+  aside, since without it every item would be free to buy again. While it can't be read, every
+  attempt tries again, so restoring it needs no restart.
+* **Outcomes**: `accepted` (2xx), `refused` (any other status), `unreachable` (never connected),
+  `unknown` (connected, but no clear answer). All keep the lock, and nothing is ever sent
+  again by itself. An entry still `sending` when the file is loaded (a crash) becomes
+  `unknown` and is announced once.
+* **Threads**: each purchase runs on its own thread, after the stock alert is queued. Quitting
+  waits for one in flight for what is left of the tasks' 5 s (at least 0.5 s); an answer
+  after that is dropped, so the next start reports `unknown`.
+* **Stale detections** (`Engine._may_buy`, asked before locking and again right before
+  sending): the task must exist and be on, the runner must own the state, and the app must not
+  be quitting. A lock taken but not used because of this is released.
+* **Reset** (`POST /api/auto-buy/reset`) needs the lock's `ts` too, so an old page can't lift a
+  newer lock, and is refused while a request is in flight. It only removes the lock: the next
+  purchase needs a new detection.
+* Only the PC may change `valor_url`: a phone could otherwise make the app call any address.
+  A phone may do the rest (choose items, see and reset locks).
+
+Known limits: the same item through two different domains of one shop (its own and
+`*.myshopify.com`) has two locks, and so do two copies of MonitorApp. Valor has no public
+documentation for this request; the start of its answer is kept in the lock (`reply`).
+
+In tests, `tests/conftest.py` refuses to open a connection to any Valor that isn't on 127.0.0.1.
 
 ### Discord delivery
 
@@ -231,7 +281,7 @@ per device. Removing a device (any device from the PC; a phone only itself, whic
 clears its cookie) rejects its next request and closes its open event streams.
 
 **PC only** (a phone gets 403 `{"error": "That can only be done on the computer running
-MonitorApp"}`): changing `remote_access`, `remote_port` or `remote_tailscale_only` (sending their current values back is fine), creating or
+MonitorApp"}`): changing `remote_access`, `remote_port`, `remote_tailscale_only` or `valor_url` (sending their current values back is fine), creating or
 cancelling a pairing code, removing another device, and `POST /api/shutdown`. Everything
 else works from a phone, and its changes are logged with the device's name, e.g.
 `Phone 'Pixel 7': stopped Shopify · kith.com`.
@@ -430,7 +480,7 @@ to `<name>.corrupt-<date>-<time>` (never overwriting an older one) and reported 
 the Logs view. A file that can't be *opened* (antivirus, OneDrive, a backup tool) is
 retried for ~1.5 s, then the app refuses to start rather than start empty and overwrite
 it. `write_json` writes a temp file, fsyncs it and replaces the target; lone
-surrogates are written as `\u` escapes.
+surrogates are written as `\u` escapes. `autobuy.json` has stricter rules (see *Auto-buy once*).
 
 ## HTTP API (all JSON, same origin)
 
@@ -450,7 +500,7 @@ hold a thread). Responses are ASCII JSON (`\u` escapes). Errors are
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | GET | `/api/ping` | (no header needed) | `{app, version}` |
-| GET | `/api/bootstrap` | | `{app, version, meta, settings, discord_health, tasks, proxy_lists, alerts (newest first, 100), logs (oldest first, 400), remote: RemoteStatus, update: UpdateStatus, client: {remote: bool, device: {id, name} \| null}}` |
+| GET | `/api/bootstrap` | | `{app, version, meta, settings, discord_health, tasks, proxy_lists, alerts (newest first, 100), logs (oldest first, 400), auto_buy: AutoBuyStatus, remote: RemoteStatus, update: UpdateStatus, client: {remote: bool, device: {id, name} \| null}}` |
 | GET | `/api/meta` | | `{monitor_types: [TypeMeta], http_backends: {curl_cffi: bool, urllib: true}, impersonate_choices, in_venv: bool, install_curl_cffi}` |
 | GET/PUT | `/api/settings` | partial Settings; on/off settings take only `true`/`false` (or `1`/`0`), anything else is a 400 naming the setting | Settings |
 | GET | `/api/tasks` | | `[TaskView]` |
@@ -467,6 +517,8 @@ hold a thread). Responses are ASCII JSON (`\u` escapes). Errors are
 | GET/DELETE | `/api/alerts` | `?limit=` | `[AlertEntry]` newest first |
 | GET/DELETE | `/api/logs` | `?task_id=&limit=` | `[LogEntry]` oldest first |
 | POST | `/api/webhook/test` | `{url?}` (defaults to saved) | `{ok, message, warning}` |
+| GET | `/api/auto-buy` | | AutoBuyStatus |
+| POST | `/api/auto-buy/reset` | `{key, ts}` of the lock to lift | AutoBuyStatus; 409 if that lock is gone, newer or still being sent |
 | POST | `/api/shutdown` | | `{ok}`, then the app quits (PC only) |
 | GET | `/api/remote` | | RemoteStatus (`current` marks the asking phone) |
 | POST/DELETE | `/api/remote/pairing` | | POST: `{code, expires_at, urls: ["http://<addr>:<port>/pair?code=..."]}` / DELETE: `{ok}` (PC only) |
@@ -501,6 +553,7 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
 // Field.kind: text | url | textarea | number | toggle | select | keywords | password
 // Field.disabled_by (optional): key of a toggle that greys this field out while it is on,
 //   or a list of toggle keys (greyed while any of them is on), e.g. ["new_only", "first_page_only"]
+// Field.shown_by (optional): key of a toggle; the field is only in the form while it is on
 
 // TaskView
 {"id": "t_ab12cd34ef", "type": "shopify", "type_name": "Shopify", "color": "#95BF47", "icon": "bag",
@@ -521,7 +574,14 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
  "remote_access": false,             // phone access on/off (PC only)
  "remote_port": 8676,                // 1024-65535, not the dashboard's port (PC only)
  "remote_tailscale_only": false,     // phone listener refuses non-Tailscale peers (PC only)
- "update_check": true}               // check GitHub for a new release at start and once a day
+ "update_check": true,               // check GitHub for a new release at start and once a day
+ "valor_url": ""}                    // http://host:port of Valor; empty = auto-buy is off (PC only)
+
+// AutoBuyStatus: items auto-buy already tried, newest first; error: why the lock file can't be read
+{"locks": [{"key": "kith.com/4001", "host": "kith.com", "variant_id": "4001", "title": "Dunk Low Panda", "size": "9",
+            "url": "https://...", "image": "https://...", "price": "$110.00", "ts": 1765350000000,
+            "outcome": "sending|accepted|refused|unreachable|unknown", "detail": "HTTP 200", "reply": ""}],
+ "error": ""}
 
 // RemoteStatus (phone access)
 {"enabled": true, "listening": true, "port": 8676,
@@ -581,5 +641,6 @@ outside a venv, `python3 -m pip install curl_cffi` elsewhere.
 | `settings` | Settings |
 | `proxies` | `[ProxyListView]` |
 | `discord_health` | DiscordHealth, whenever it changes |
+| `auto_buy` | AutoBuyStatus, whenever a lock is taken, gets its outcome or is reset |
 | `remote` | RemoteStatus, when phone access is turned on/off or fails, a device is paired or removed, or pairing starts/ends (each phone's stream marks its own device `current`) |
 | `update` | UpdateStatus, whenever it changes (a check starts or ends, download progress, install state, skip, result) |
