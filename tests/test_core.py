@@ -742,6 +742,39 @@ def test_cookies_persist_between_requests(web, prefer):
 
 
 @BACKENDS
+def test_each_proxy_keeps_its_own_cookies(prefer):
+    # One visitor's cookies arriving from several IPs at once gets a bot check (HTTP 403) from Shopify.
+    seen: dict[str, list[str]] = {"one": [], "two": []}
+
+    def proxy_app(name):
+        def app(h):
+            seen[name].append(h.headers.get("Cookie", ""))
+            return 200, {"Set-Cookie": f"visitor={name}; Path=/", "Content-Type": "text/plain"}, b"ok"
+        return app
+
+    with serve(proxy_app("one")) as one, serve(proxy_app("two")) as two:
+        client = HttpClient(rotator=ProxyRotator([one.split("//")[1], two.split("//")[1]]), prefer=prefer, timeout=5)
+        for _ in range(6):
+            assert client.get("http://shop.invalid/products.json").status == 200
+        client.close()
+    assert seen == {"one": ["", "visitor=one", "visitor=one"], "two": ["", "visitor=two", "visitor=two"]}
+
+
+@pytest.mark.skipif(not HAVE_CURL_CFFI, reason="needs curl_cffi")
+def test_open_sessions_are_capped_with_a_long_proxy_list(monkeypatch):
+    monkeypatch.setattr("monitorapp.http.MAX_SESSIONS", 2)
+    client = HttpClient(prefer="curl_cffi")
+    a, b, c = (Proxy("http", f"10.0.0.{n}", 80) for n in (1, 2, 3))
+    first = client._session_for(a)
+    client._session_for(b)
+    assert client._session_for(a) is first  # just used, so b is the one to go
+    client._session_for(c)
+    assert list(client._sessions) == [a, c]
+    client.close()
+    assert not client._sessions
+
+
+@BACKENDS
 def test_response_basics(web, prefer):
     resp = HttpClient(prefer=prefer, timeout=5).get(f"{web}/latin1")
     assert resp.status == 200 and resp.ok

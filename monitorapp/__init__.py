@@ -1,4 +1,4 @@
 """MonitorApp: run Shopify, Rockstar and other store monitors from one dashboard."""
 
-__version__ = "1.5.6"
+__version__ = "1.5.7"
 APP_NAME = "MonitorApp"
