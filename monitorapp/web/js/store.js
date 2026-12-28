@@ -3,11 +3,12 @@
 //
 // Topics: reset, tasks {changed?, removed?, reordered?}, logs {added}, logs-cleared,
 //         alerts {added}, alert-updated {alert}, alerts-cleared, settings, proxies,
-//         discord-health, remote, update, connection, unread
+//         discord-health, auto-buy, remote, update, connection, unread
 
 const LOG_LIMIT = 1500;
 export const ALERT_LIMIT = 300; // the server keeps this many too
 const NO_HEALTH = { ok: null, error: '', ts: null };
+const NO_AUTO_BUY = { locks: [], error: '' };
 const NO_REMOTE = { enabled: false, listening: false, port: null, error: '', addresses: [], devices: [], pairing: { active: false, expires_at: null } };
 const LOCAL_CLIENT = { remote: false, device: null };
 const SEEN_KEY = 'monitorapp.alertsSeenAt';
@@ -43,6 +44,7 @@ class Store {
     this.types = new Map();
     this.settings = {};
     this.discordHealth = NO_HEALTH; // ok: null = nothing sent yet, false = alerts aren't reaching Discord
+    this.autoBuy = NO_AUTO_BUY; // items auto-buy already tried {locks: newest first, error}
     this.remote = NO_REMOTE; // phone access: listener status, addresses, paired devices, pairing
     this.client = LOCAL_CLIENT; // this window: the PC's own dashboard, or a paired phone {remote, device}
     this.update = null; // the in-app updater's status (GET /api/update), null if the server has none
@@ -78,6 +80,7 @@ class Store {
     this.types = new Map((this.meta.monitor_types || []).map((t) => [t.type, t]));
     this.settings = boot.settings || {};
     this.discordHealth = boot.discord_health || NO_HEALTH;
+    this.autoBuy = { ...NO_AUTO_BUY, ...(boot.auto_buy || {}) };
     this.remote = { ...NO_REMOTE, ...(boot.remote || {}) };
     this.client = { ...LOCAL_CLIENT, ...(boot.client || {}) };
     this.update = boot.update || null;
@@ -134,6 +137,9 @@ class Store {
       case 'discord_health':
         this.discordHealth = data || NO_HEALTH;
         this.emit('discord-health');
+        break;
+      case 'auto_buy':
+        this.setAutoBuy(data);
         break;
       case 'remote':
         this.setRemote(data);
@@ -229,6 +235,11 @@ class Store {
   setSettings(settings) {
     this.settings = settings || {};
     this.emit('settings');
+  }
+
+  setAutoBuy(status) {
+    this.autoBuy = { ...NO_AUTO_BUY, ...(status || {}) };
+    this.emit('auto-buy');
   }
 
   setRemote(remote) {

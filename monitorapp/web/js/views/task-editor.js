@@ -7,6 +7,7 @@ import { h, openModal, focusInside, iconButton, replaceContent, switchControl, t
 import { fieldShell, inputWithAffix, linkDisabledFields, renderField } from '../forms.js';
 import { countLines, fmtDuration, msToSeconds, plural, safeColor } from '../format.js';
 import { icon } from '../icons.js';
+import { attachAutoBuyNotes } from './auto-buy.js';
 import { openProxyEditor } from './proxy-dialogs.js';
 
 /** Open the editor: no task = create (store picker first), a task = edit it. */
@@ -61,8 +62,14 @@ function showForm(modal, type, task, { fromPicker = false } = {}) {
     typeBadge(type, 'lg'));
 
   const config = task?.config || {};
-  const controls = type.fields.map((field) => renderField(field, config[field.key], { editing, onInput: refreshSubmitLabel }));
+  let autoBuyNotes = null;
+  const onInput = () => {
+    refreshSubmitLabel();
+    autoBuyNotes?.update();
+  };
+  const controls = type.fields.map((field) => renderField(field, config[field.key], { editing, onInput }));
   linkDisabledFields(controls);
+  autoBuyNotes = attachAutoBuyNotes(controls);
   const main = controls.filter((c) => !c.field.advanced);
   const advanced = controls.filter((c) => c.field.advanced);
 

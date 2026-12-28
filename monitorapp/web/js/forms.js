@@ -13,10 +13,10 @@ const KEYWORD_HINTS = [
   { label: 'a|b', insert: '|', tip: 'Either word matches, e.g. jordan|yeezy', inline: true },
 ];
 
-// Plugin help text spells out syntax such as +word, -word, a|b, a+b or /a/path. Those
+// Plugin help text spells out syntax such as +word, -word, a|b, a+b, /a/path or ?name=. Those
 // tokens are shown as code so they never break across lines (a lone "-" at a line end
 // reads as a dash, not as part of "-word").
-const HELP_TOKEN = /(^|[\s(“"'])([+-][\p{L}\p{N}_]+|[\p{L}\p{N}_]+(?:[|+][\p{L}\p{N}_]+)+|\/[\w-]+(?:\/[\w.-]+)+)(?=$|[\s,.;:)”"'])/gu;
+const HELP_TOKEN = /(^|[\s(“"'])([+-][\p{L}\p{N}_]+|[\p{L}\p{N}_]+(?:[|+][\p{L}\p{N}_]+)+|\/[\w-]+(?:\/[\w.-]+)+|\?\w+=)(?=$|[\s,.;:)”"'])/gu;
 
 export function helpText(text) {
   const source = String(text || '');
@@ -159,10 +159,17 @@ function setDisabled(el, off) {
  * Grey out fields whose `disabled_by` toggle is on (e.g. Shopify's "New products only"
  * makes the restock toggles moot). `disabled_by` is one toggle key or a list of them:
  * the field is greyed while any of them is on. Values are kept and still sent, so
- * turning the toggle off again brings them back as they were.
+ * turning the toggle off again brings them back as they were. A field with `shown_by`
+ * (one toggle key) is only there while that toggle is on.
  */
 export function linkDisabledFields(controls) {
   for (const c of controls) {
+    const shower = controls.find((o) => o.isToggle && o.field.key === c.field.shown_by);
+    if (shower) {
+      const show = () => { c.el.hidden = !shower.get(); };
+      shower.el.addEventListener('change', show);
+      show();
+    }
     const keys = [].concat(c.field.disabled_by || []);
     const owners = controls.filter((o) => o.isToggle && keys.includes(o.field.key));
     if (!owners.length) continue;

@@ -336,6 +336,7 @@
 .alert-card.kind-low-stock, .kind-chip.kind-low-stock { --k: var(--orange); --k-text: var(--orange-text); --k-soft: var(--orange-soft); }
 .alert-card.kind-price, .kind-chip.kind-price { --k: var(--yellow); --k-text: var(--yellow-text); --k-soft: var(--yellow-soft); }
 .alert-card.kind-sold-out, .kind-chip.kind-sold-out { --k: var(--red); --k-text: var(--red-text); --k-soft: var(--red-soft); }
+.alert-card.kind-auto-buy, .kind-chip.kind-auto-buy { --k: var(--accent); --k-text: var(--accent-text); --k-soft: var(--accent-soft); }
 .alert-card.kind-test, .kind-chip.kind-test { --k: var(--purple); --k-text: var(--purple-text); --k-soft: var(--purple-soft); }
 .alert-card.kind-other { --k-text: color-mix(in srgb, var(--k) 80%, var(--text)); --k-soft: color-mix(in srgb, var(--k) 14%, transparent); }
 .kind-chip { --k: var(--slate); }
@@ -680,6 +681,20 @@ a.alert-title:hover .alert-title-icon { color: var(--accent-text); }
 .device-meta .mono { font-size: 12px; }
 .device-empty { display: flex; align-items: center; gap: 8px; padding: 14px; color: var(--muted); font-size: 13px; }
 .this-phone-label > span { color: var(--accent-text); }
+
+/* Auto-buy: locked items in Settings, notes in the task form */
+.auto-buy-care { margin: 0; background: var(--amber-soft); border-color: color-mix(in srgb, var(--amber) 30%, transparent); }
+.auto-buy-care .icon { color: var(--amber-text); }
+.auto-buy-care p { text-wrap: pretty; }
+.status-badge.is-off { background: var(--slate-soft); color: var(--slate-text); }
+.lock-name { color: var(--text); }
+.lock-row .btn { flex: none; }
+.lock-outcome { font-weight: 600; }
+.lock-outcome.is-ok { color: var(--green-text); }
+.lock-outcome.is-warn { color: var(--amber-text); }
+.lock-outcome.is-bad { color: var(--red-text); }
+.lock-confirm { display: flex; flex-direction: column; gap: 12px; }
+.auto-buy-notes { display: flex; flex-direction: column; gap: 6px; }
 
 /* "Pair a phone" dialog */
 .pair-dialog .modal-body { padding-bottom: 20px; }

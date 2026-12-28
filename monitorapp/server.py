@@ -39,6 +39,7 @@ from typing import Any, Callable, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 from . import APP_NAME, __version__
+from .autobuy import normalize_valor_url
 from .engine import ApiError, Engine, switch_value
 from .phone_guard import refuse_this_computer
 from .proxies import parse_proxy, parse_proxy_list
@@ -177,6 +178,8 @@ class App:
         add("DELETE", "/api/logs", lambda q, b, c: self._ok(e.bus.logs.clear()), note="cleared the log")
         add("POST", "/api/webhook/test", lambda q, b, c: e.test_webhook(self._from_phone(c, b, url=True)),
             note="tested the Discord webhook")
+        add("GET", "/api/auto-buy", lambda q, b, c: e.auto_buyer.status())
+        add("POST", "/api/auto-buy/reset", lambda q, b, c: e.reset_auto_buy(b), note="allowed another auto-buy")
         add("POST", "/api/shutdown", lambda q, b, c: self.shutdown(), local=True)
         # Phone access
         add("GET", "/api/remote", lambda q, b, c: self.remote.status(c.device_id))
@@ -236,7 +239,9 @@ class App:
                 "remote_tailscale_only": lambda v: (switch_value("remote_tailscale_only", v)
                                                     == before["remote_tailscale_only"])}
         changes = [k for k, is_same in same.items() if k in body and not is_same(body[k])]
-        if client.remote and changes:
+        # Where quick tasks go is for the PC alone: a phone could send them (and what they
+        # buy) anywhere, or make the app call any address on the PC's network.
+        if client.remote and (changes or not _same_valor_url(body, before["valor_url"])):
             raise ApiError(PC_ONLY, 403)  # a phone can't turn phone access off (or move it) under itself
         if "remote_port" in changes and valid_port(body["remote_port"]) == self.remote.local_port:
             raise ApiError(f"Port {self.remote.local_port} is the dashboard's own port. Choose another port.")
@@ -333,6 +338,7 @@ class App:
             "proxy_lists": e.list_proxy_lists(),
             "alerts": e.list_alerts(100),
             "logs": list(e.bus.logs)[-400:],
+            "auto_buy": e.auto_buyer.status(),
             "remote": self.remote.status(client.device_id),
             "update": self.updater.status(client.remote),
             "client": {"remote": client.remote,
@@ -389,6 +395,16 @@ class App:
             return next((p["name"] for p in self.engine.list_proxy_lists() if p["id"] == groups["pid"]),
                         groups["pid"])
         return ""
+
+
+def _same_valor_url(body: dict, current: str) -> bool:
+    """Whether a settings request leaves the Valor address as it is."""
+    if "valor_url" not in body:
+        return True
+    try:
+        return isinstance(body["valor_url"], str) and normalize_valor_url(body["valor_url"]) == current
+    except ValueError:
+        return False
 
 
 def _added_tasks(body: Any, views: list[dict]) -> str:

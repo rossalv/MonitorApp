@@ -426,6 +426,9 @@
   .update-status-text > .update-bar { max-width: none; }
   .update-actions .btn { flex: 1 1 auto; }
   .device-row { flex-wrap: wrap; }
+  .lock-row .device-text { flex-basis: 100%; }
+  .lock-row .btn { flex: 1; }
+  .lock-row .device-name > .lock-name { white-space: normal; }
   .this-phone .btn { white-space: nowrap; }
 
   /* --- toasts: drop in at the top, full width. The bottom of a phone screen is busy (tab bar,

@@ -71,6 +71,10 @@ class FakeValor:
 
     def close(self) -> None:
         self.release.set()
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)  # or the accept() in progress takes one more
+        except OSError:
+            pass
         self._sock.close()
 
 
