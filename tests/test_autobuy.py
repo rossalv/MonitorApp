@@ -5,7 +5,10 @@ from a restock to one quick task is in test_autobuy_tasks.py."""
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -252,6 +255,23 @@ def test_a_crash_before_the_answer_shows_as_unknown_and_is_never_sent_again(tmp_
     third = Buyer(tmp_path, valor.url)
     third.auto.recover()
     assert third.told == []  # said once
+
+
+def test_a_process_killed_while_valor_is_asked_never_asks_again(tmp_path):
+    code = ("import sys; from pathlib import Path; from monitorapp.autobuy import AutoBuyer; "
+            "from monitorapp.monitors import BuyItem; "
+            "AutoBuyer(Path(sys.argv[1]), get_address=lambda: sys.argv[2], log=print, announce=print)"
+            ".trigger(BuyItem('shop.example.com', '4001'), still_wanted=lambda: True).join()")
+    with fake_valor("hang") as fake:
+        app = subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "autobuy.json"), fake.url],
+                               cwd=Path(__file__).resolve().parent.parent)
+        wait_for(lambda: fake.requests, timeout=15)
+        app.kill()
+        app.wait(10)
+        again = Buyer(tmp_path, fake.url)
+        again.auto.recover()
+        again.buy()
+        assert len(fake.requests) == 1 and again.told_outcomes() == ["unknown"] == again.outcomes()
 
 
 def test_without_an_address_nothing_is_sent_or_locked(tmp_path):
