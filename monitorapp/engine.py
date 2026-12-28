@@ -13,11 +13,12 @@ import time
 import traceback
 from typing import Any
 
+from .autobuy import AutoBuyer, LockFileError, normalize_valor_url, outcome_alert
 from .discord import Delivery, DiscordNotifier, build_payload, is_discord_webhook
 from .events import EventBus
 from .http import (IMPERSONATE_CHOICES, INSTALL_CURL_CFFI, HttpClient, HttpError, NetworkError, RateLimited,
                    HAVE_CURL_CFFI)
-from .monitors import Alert, BaseMonitor, MonitorContext, MonitorError, StopRequested, load_plugins
+from .monitors import Alert, BaseMonitor, BuyItem, MonitorContext, MonitorError, StopRequested, load_plugins
 from .proxies import ProxyRotator, parse_proxy, parse_proxy_list
 from .storage import DEFAULT_SETTINGS, Storage
 from .util import clamp, new_id, now_ms, truncate, valid_port
@@ -169,6 +170,7 @@ class TaskRunner(threading.Thread):
         ctx = MonitorContext(
             task_id=self.task_id, task_name=task["name"], config=task["config"], state=state, http=http,
             stop_event=self.stop_event, _log=self._log, _alert=lambda a: eng._on_alert(self, a),
+            _auto_buy=lambda item: eng._on_auto_buy(self, item),
             _mark_dirty=self._mark_dirty,
             _set_status=lambda text: eng._set_runtime(self.task_id, status_text=truncate(str(text), 120),
                                                       runner=self),
@@ -305,6 +307,10 @@ class Engine:
         self._alerts_dirty = False
         self._warned_no_webhook: set[str] = set()
         self._closing = False
+        self.auto_buyer = AutoBuyer(storage.dir / "autobuy.json",
+                                    get_address=lambda: self.get_settings()["valor_url"],
+                                    log=self._auto_buy_log, announce=self._announce_auto_buy,
+                                    on_change=lambda status: self.bus.publish("auto_buy", status))
         self._ticker = threading.Thread(target=self._tick, name="engine-ticker", daemon=True)
 
     # ------------------------------------------------------------------ lifecycle
@@ -319,6 +325,7 @@ class Engine:
             self.bus.log("warning", "curl_cffi is not installed. Stores like Shopify block plain Python much "
                                     f"more often. Install it: {INSTALL_CURL_CFFI}")
         self._resend_outbox()
+        self.auto_buyer.recover()  # before any task runs: quick tasks a crash cut off
         if self.settings.get("resume_on_launch"):
             resumed = [tid for tid, t in self.tasks.items() if t.get("running")]
             for tid in resumed:
@@ -350,6 +357,8 @@ class Engine:
                 if node.is_alive():  # stuck in a request: keep what it has seen so far
                     node.save_state(force=True)
                 node = node.prev
+        # A quick task in flight may still get its answer; otherwise it is "unknown" next time.
+        self.auto_buyer.close(max(0.5, deadline - time.monotonic()))
         unsent = self.notifier.flush(discord_timeout)
         if unsent:
             try:
@@ -457,6 +466,11 @@ class Engine:
                     if port is None:
                         raise ApiError("The phone access port must be a number from 1024 to 65535")
                     new[key] = port
+                elif key == "valor_url":
+                    try:
+                        new[key] = normalize_valor_url(value)
+                    except ValueError as exc:
+                        raise ApiError(str(exc)) from None
                 else:
                     new[key] = str(value or "").strip()
             if new["webhook_url"] and not new["webhook_url"].startswith(("http://", "https://")):
@@ -573,6 +587,21 @@ class Engine:
         return {"type": cls.type_id, "name": truncate(name, 80), "config": config, "delay_ms": delay,
                 "proxy_list_id": proxy_list_id, "webhook_url": webhook}
 
+    def _prepare_config(self, cls: type[BaseMonitor], config: Any, proxy_list_id: Any) -> Any:
+        """The store type's lookup before a task is saved (``BaseMonitor.prepare``). It may
+        ask the store something, so never call this while holding the engine lock."""
+        if not isinstance(config, dict) or cls.prepare.__func__ is BaseMonitor.prepare.__func__:
+            return config  # the caller rejects one that isn't an object
+        settings = self.get_settings()
+        http = HttpClient(rotator=ProxyRotator(self._proxy_lines(proxy_list_id)), prefer=settings["http_client"],
+                          impersonate=settings["impersonate"], timeout=min(15.0, float(settings["request_timeout_s"])))
+        try:
+            return cls.prepare(config, http)
+        except ValueError as exc:
+            raise ApiError(str(exc)) from None
+        finally:
+            http.close()
+
     def create_tasks(self, payload: dict) -> list[dict]:
         """Create one task, or several when a multi-line field (e.g. a list of store
         URLs, one per line) is filled in. ``start: true`` starts them right away."""
@@ -599,6 +628,7 @@ class Engine:
             if len(variants) > 1:
                 p["name"] = ""  # each gets its own name from its target
             try:
+                p["config"] = self._prepare_config(cls, cfg, payload.get("proxy_list_id"))
                 cleaned.append(self._clean_task_input(p))
             except ApiError as exc:
                 prefix = f"Line {i + 1}: " if len(variants) > 1 else ""
@@ -623,6 +653,13 @@ class Engine:
         return views
 
     def update_task(self, tid: str, payload: dict) -> dict:
+        if isinstance(payload, dict) and "config" in payload:
+            with self._lock:
+                task = dict(self.tasks.get(tid) or {})
+            cls = self.monitors.get(task.get("type") or "")
+            if cls is not None:
+                proxies = payload.get("proxy_list_id", task.get("proxy_list_id"))
+                payload = {**payload, "config": self._prepare_config(cls, payload["config"], proxies)}
         with self._lock:
             existing = self.tasks.get(tid)
             if existing is None:
@@ -881,8 +918,14 @@ class Engine:
             self._dirty_tasks.add(tid)
             task_name, webhook = t["name"], t.get("webhook_url") or self.settings["webhook_url"]
             settings = dict(self.settings)
-        entry = self.bus.alert({"task_id": tid, "task_name": task_name, "type": t["type"],
-                                "type_name": cls.name if cls else t["type"], **alert.to_dict(),
+        self._publish_alert(alert, tid=tid, task_name=task_name, ttype=t["type"],
+                            type_name=cls.name if cls else t["type"], webhook=webhook, settings=settings)
+
+    def _publish_alert(self, alert: Alert, *, tid: str | None, task_name: str, ttype: str, type_name: str,
+                       webhook: str, settings: dict) -> None:
+        """Show an alert in Activity and send it to Discord."""
+        entry = self.bus.alert({"task_id": tid, "task_name": task_name, "type": ttype, "type_name": type_name,
+                                **alert.to_dict(),
                                 "discord": "queued" if webhook else "off", "discord_error": ""})
         self._alerts_dirty = True
         self.bus.log("alert", f"{alert.kind_label}: {alert.title}", task_id=tid, task_name=task_name)
@@ -895,6 +938,58 @@ class Engine:
             self._warned_no_webhook.add(tid)
             self.bus.log("warning", "No Discord webhook set: alerts only show in Activity. "
                                     "Add one in Settings.", task_id=tid, task_name=task_name)
+
+    # ------------------------------------------------------------------ auto-buy once (autobuy.py)
+    def _on_auto_buy(self, runner: TaskRunner, item: BuyItem) -> None:
+        """A task's chosen item came in stock (after its stock alert went out). The rest
+        happens on a thread of its own, so a slow Valor holds up neither checks nor alerts."""
+        tid = runner.task_id
+        with self._lock:
+            t = self.tasks.get(tid)
+            if t is None or not self._may_buy(runner):
+                return
+            cls = self.monitors.get(t["type"])
+            context = {"tid": tid, "task_name": t["name"], "ttype": t["type"],
+                       "type_name": cls.name if cls else t["type"], "webhook": t.get("webhook_url") or ""}
+        self.auto_buyer.trigger(item, still_wanted=lambda: self._may_buy(runner), context=context)
+
+    def _may_buy(self, runner: TaskRunner) -> bool:
+        """Whether a detection still counts: not while quitting, not from a stopped or deleted
+        task, and not from a runner whose state is being thrown away (new settings, a reset).
+        One that is only being restarted counts, as it does for alerts."""
+        with self._lock:
+            t = self.tasks.get(runner.task_id)
+            return bool(t and t.get("running") and runner.owns_state and not self._closing)
+
+    def _auto_buy_log(self, level: str, msg: str, context: dict | None) -> None:
+        context = context or {}
+        self.bus.log(level, msg, task_id=context.get("tid"), task_name=context.get("task_name", ""))
+
+    def _announce_auto_buy(self, entry: dict, context: dict | None) -> None:
+        """How a purchase went, in Activity and Discord. ``context`` is None for one that a
+        crash cut off (its task may be gone)."""
+        alert = outcome_alert(entry)
+        settings = self.get_settings()
+        context = context or {"tid": None, "task_name": "Auto-buy", "ttype": "shopify", "type_name": "Shopify",
+                              "webhook": ""}
+        self._auto_buy_log("info" if entry["outcome"] == "accepted" else "error",
+                           alert.description.replace("\n", " "), context)
+        self._publish_alert(alert, settings=settings,
+                            **{**context, "webhook": context["webhook"] or settings["webhook_url"]})
+
+    def reset_auto_buy(self, payload: dict) -> dict:
+        """"Allow another buy": lift the lock the user was looking at (``key`` and ``ts``)."""
+        if not isinstance(payload, dict):
+            raise ApiError("Expected a JSON object")
+        try:
+            entry = self.auto_buyer.reset(payload.get("key"), payload.get("ts"))
+        except (LookupError, LockFileError) as exc:
+            raise ApiError(str(exc.args[0]), 409) from None
+        except OSError as exc:
+            raise ApiError(f"Could not save that ({exc.strerror or exc}). The item stays locked.", 500) from None
+        name = " – ".join(x for x in (entry.get("title"), entry.get("size")) if x) or entry["key"]
+        self.bus.log("info", f"Auto-buy may buy “{name}” once more, the next time it comes in stock")
+        return self.auto_buyer.status()
 
     def _on_discord_result(self, delivery: Delivery, status: str, error: str) -> None:
         """Called by the notifier's thread for every outcome of an alert's delivery."""

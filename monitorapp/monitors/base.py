@@ -56,6 +56,8 @@ class Field:
     # is on (while any of them is on): the form greys this field out (its value is kept,
     # so turning the toggle off restores it).
     disabled_by: str | list[str] | None = None
+    # Key of a toggle this field belongs to: the form shows the field only while it is on.
+    shown_by: str | None = None
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -146,6 +148,7 @@ class MonitorContext:
     _alert: Callable[[Alert], None]
     _mark_dirty: Callable[[], None]
     _set_status: Callable[[str], None] = lambda text: None
+    _auto_buy: Callable[[BuyItem], None] = lambda item: None
 
     def log(self, msg: str, level: str = "info") -> None:
         self._log(level, msg)
@@ -156,6 +159,11 @@ class MonitorContext:
 
     def alert(self, alert: Alert) -> None:
         self._alert(alert)
+
+    def auto_buy(self, item: BuyItem) -> None:
+        """The item the user chose to buy just came in stock (a detection that alerts, never
+        the first check). The engine buys it at most once; this returns at once."""
+        self._auto_buy(item)
 
     def save_state(self) -> None:
         """Tell the engine ``state`` changed so it gets written to disk."""
@@ -196,6 +204,13 @@ class BaseMonitor:
         self.http = ctx.http
 
     # --- class-level hooks ------------------------------------------------------
+    @classmethod
+    def prepare(cls, config: dict, http: HttpClient) -> dict:
+        """Called with the user's input before ``validate`` when a task is saved, for a
+        lookup at the store that saving needs. Return the config to validate; raise
+        ``ValueError("message")`` to reject. The default does nothing."""
+        return config
+
     @classmethod
     def validate(cls, config: dict) -> dict:
         """Normalise and check user input; raise ``ValueError("message")`` to reject.

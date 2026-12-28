@@ -10,13 +10,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Iterator
 
 from monitorapp.http import HttpClient
-from monitorapp.monitors import Alert, MonitorContext
+from monitorapp.monitors import Alert, BuyItem, MonitorContext
 from monitorapp.proxies import ProxyRotator
 
 
 class Captured:
     def __init__(self) -> None:
         self.alerts: list[Alert] = []
+        self.buys: list[BuyItem] = []
         self.logs: list[tuple[str, str]] = []
         self.status: str = ""
         self.dirty = 0
@@ -40,6 +41,7 @@ def make_ctx(config: dict, state: dict | None = None, *, prefer: str = "urllib",
         stop_event=threading.Event(),
         _log=lambda level, msg: cap.logs.append((level, msg)),
         _alert=cap.alerts.append,
+        _auto_buy=cap.buys.append,
         _mark_dirty=lambda: setattr(cap, "dirty", cap.dirty + 1),
         _set_status=lambda text: setattr(cap, "status", text),
     )

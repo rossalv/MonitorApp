@@ -20,9 +20,9 @@ import re
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ..filters import KeywordFilter
-from ..http import HttpError, NetworkError
+from ..http import HttpClient, HttpError, NetworkError
 from ..util import host_of, now_ms
-from .base import Alert, BaseMonitor, Field, MonitorContext, MonitorError, register
+from .base import Alert, BaseMonitor, BuyItem, Field, MonitorContext, MonitorError, register
 
 PAGE_SIZE = 250            # Shopify's hard cap per page
 MAX_PAGES = 100            # 25,000 products is far beyond any real store
@@ -51,6 +51,9 @@ _HOST_RE = re.compile(rf"^(?:(?:{_LABEL}\.)+(?:[a-z]{{2,63}}|xn--[a-z0-9-]{{1,59
                       r"|localhost|\d{1,3}(?:\.\d{1,3}){3})$")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_PRODUCT_PATH = re.compile(r"/products/([A-Za-z0-9_%.-]+)/?$")
+_ITEM_HINT = "Paste a product link with ?variant= in it, a /cart/<variant id>:1 link, or the variant id alone"
+SIZES_LISTED = 30          # sizes named when a product link leaves the choice open
 
 
 class _StoreLocked(Exception):
@@ -108,6 +111,59 @@ def normalize_endpoint(raw: str) -> str:
     return f"{path}?{query}" if query else path
 
 
+def normalize_buy_item(raw: str, store_url: str) -> str:
+    """The one item auto-buy may buy, as a variant id or a link that holds one (kept as a
+    link so it stays readable, and so it can't outlive a change of store). Raises
+    ValueError unless it names exactly one variant, of this store."""
+    typed = (raw or "").strip()
+    if re.fullmatch(r"[0-9]{1,20}", typed):
+        return typed
+    if not typed:
+        raise ValueError("Item to buy: paste the link of the exact size you want")
+    if "/" not in typed:
+        raise ValueError(f"Item to buy: “{typed}” isn't a link or a variant id. {_ITEM_HINT}")
+    host, path, query = _split_item_link(typed, store_url)
+    cart = re.search(r"/cart/(.*)$", path)
+    if cart:
+        one = re.fullmatch(r"([0-9]{1,20}):1/?", cart[1])
+        if one:
+            return f"https://{host}/cart/{one[1]}:1"
+        if ":" in cart[1]:
+            raise ValueError("Item to buy: auto-buy always buys one of one item, so the cart link must end in "
+                             "/cart/<variant id>:1")
+        raise ValueError(f"Item to buy: that cart link has no variant id. {_ITEM_HINT}")
+    product = _PRODUCT_PATH.search(path)
+    variants = [v for k, v in parse_qsl(query, keep_blank_values=True) if k == "variant"]
+    if not product:
+        raise ValueError(f"Item to buy: that link has no variant id. {_ITEM_HINT}")
+    if not variants:
+        raise ValueError("Item to buy: that link is for the whole product. Pick a size on the store, then paste "
+                         "the link again: it should have ?variant= in it")
+    if len(variants) > 1 or not re.fullmatch(r"[0-9]{1,20}", variants[0]):
+        raise ValueError(f"Item to buy: the ?variant= in that link isn't one variant id. {_ITEM_HINT}")
+    return f"https://{host}/products/{product[1]}?variant={variants[0]}"
+
+
+def buy_variant_id(item: str) -> str:
+    """The variant id in what ``normalize_buy_item`` returned."""
+    found = re.search(r"(?:^|/cart/|\?variant=)([0-9]{1,20})(?::1)?$", item or "")
+    return found[1] if found else ""
+
+
+def _split_item_link(typed: str, store_url: str) -> tuple[str, str, str]:
+    """(host, path, query) of a link on this store; ValueError if it is on another."""
+    link = typed if "://" in typed else f"https://{typed.lstrip('/')}"
+    store = host_of(store_url)
+    try:
+        origin = normalize_store_url(link)
+        parts = urlsplit(link)
+    except ValueError:
+        raise ValueError(f"Item to buy: “{typed}” isn't a link or a variant id. {_ITEM_HINT}") from None
+    if host_of(origin) != store:
+        raise ValueError(f"Item to buy: that link is on {host_of(origin)}, but this task watches {store}")
+    return urlsplit(origin).netloc, parts.path, parts.query
+
+
 @register
 class ShopifyMonitor(BaseMonitor):
     type_id = "shopify"
@@ -139,6 +195,15 @@ class ShopifyMonitor(BaseMonitor):
         Field("alert_restock", "Restocks", kind="toggle", default=True, disabled_by="new_only"),
         Field("alert_price", "Price changes", kind="toggle", default=False, disabled_by="new_only"),
         Field("alert_soldout", "Sold out", kind="toggle", default=False, disabled_by="new_only"),
+        Field("auto_buy", "Auto-buy once", kind="toggle", default=False,
+              help="Sends Valor one quick task the first time the item below comes in stock, then locks that item: "
+                   "later restocks still alert but never buy, until you reset it in Settings. One quick task can "
+                   "start several checkouts, so set Valor to 1 profile and 1 checkout task, with a low-limit card. "
+                   "Valor must be open, and this store must be in its list."),
+        Field("auto_buy_item", "Item to buy", shown_by="auto_buy",
+              placeholder="https://kith.com/products/…?variant=…",
+              help="The exact size, always one of it: a product link with ?variant= in it, a cart link that ends in "
+                   ":1, or the variant id. A plain product link works if the product has only one size."),
         Field("endpoint", "Product feed", default=DEFAULT_ENDPOINT, placeholder=DEFAULT_ENDPOINT, advanced=True,
               help="Watch a single collection instead of the whole store, "
                    "e.g. /collections/new-arrivals/products.json"),
@@ -170,7 +235,41 @@ class ShopifyMonitor(BaseMonitor):
         out["endpoint"] = normalize_endpoint(out["endpoint"])
         for key in ("max_alerts", "full_scan_every", "page_delay_ms"):
             out[key] = int(out[key])
+        # This one spends money: "false" must not count as on.
+        if config.get("auto_buy") not in (None, True, False):
+            raise ValueError("Auto-buy once must be true or false")
+        if out["auto_buy"]:
+            out["auto_buy_item"] = normalize_buy_item(out["auto_buy_item"], out["url"])
         return out
+
+    @classmethod
+    def prepare(cls, config: dict, http: HttpClient) -> dict:
+        """A plain product link as the item to buy: look up its sizes. Fine if it has only
+        one; otherwise the user must choose."""
+        typed = str(config.get("auto_buy_item") or "").strip()
+        if config.get("auto_buy") is not True or "/" not in typed:
+            return config
+        base = normalize_store_url(str(config.get("url") or ""))
+        _, path, query = _split_item_link(typed, base)
+        product = _PRODUCT_PATH.search(path)
+        if not product or any(k == "variant" for k, _ in parse_qsl(query, keep_blank_values=True)):
+            return config  # validate() deals with it
+        try:
+            resp = http.get(f"{base}/products/{product[1]}.json")
+            data = resp.json() if resp.status == 200 else None
+        except (HttpError, NetworkError, ValueError):
+            data = None
+        found = data.get("product") if isinstance(data, dict) else None
+        variants = _variants(found) if isinstance(found, dict) else []
+        if not variants:
+            raise ValueError(f"Item to buy: couldn't look that product up on {host_of(base)}. Check the link, or "
+                             "paste one with ?variant= in it")
+        if len(variants) > 1:
+            sizes = ", ".join(f"{_variant_name(v)} = {v['id']}" for v in variants[:SIZES_LISTED])
+            more = f", … +{len(variants) - SIZES_LISTED} more" if len(variants) > SIZES_LISTED else ""
+            raise ValueError(f"Item to buy: that product has {len(variants)} sizes. Pick one on the store and paste "
+                             f"that link, or paste one of these ids: {sizes}{more}")
+        return {**config, "auto_buy_item": f"{base}/products/{product[1]}?variant={variants[0]['id']}"}
 
     @classmethod
     def target_label(cls, config: dict) -> str:
@@ -202,6 +301,15 @@ class ShopifyMonitor(BaseMonitor):
         self._scan_page, self._scan_count = 1, 0  # first-scan progress shown in the status
         self._first_scan_logged = False
         self._locked_logged = False
+        # The one variant auto-buy may buy, "" when it is off. Checked again here: tasks.json
+        # may have been edited by hand.
+        self.buy_id = ""
+        if self.opts["auto_buy"] is True:
+            try:
+                self.buy_id = buy_variant_id(normalize_buy_item(str(self.opts["auto_buy_item"] or ""), self.base))
+            except ValueError as exc:
+                self.log(f"Auto-buy is off for this task. {exc}", "error")
+        self._to_buy: BuyItem | None = None  # found by _diff, reported by _send
 
     @property
     def store_name(self) -> str:
@@ -448,18 +556,57 @@ class ShopifyMonitor(BaseMonitor):
             self.log(f"Seeded {_plural(len(products), 'product')} — watching for changes")
         else:
             self.log(f"{self.store_name} has no products listed yet — anything that appears will be alerted")
+        if self.buy_id:
+            self._explain_buy(products)
         self._show_status()
+
+    def _explain_buy(self, products: dict[str, dict]) -> None:
+        """After the first check, which never buys: say what auto-buy is waiting for."""
+        for product in products.values():
+            variant = next((v for v in _variants(product) if str(v["id"]) == self.buy_id), None)
+            if variant is None:
+                continue
+            label = self._buy_item(product, variant).label
+            if not self.keywords.matches(*_haystack(product)):
+                self.log(f"Auto-buy will never buy {label}: it doesn't match this task's keywords", "warning")
+            elif variant.get("available"):
+                self.log(f"Auto-buy: {label} was already in stock on the first check, so nothing was bought. "
+                         "It buys the next time this item sells out and comes back.", "warning")
+            else:
+                self.log(f"Auto-buy: {label} is sold out now. It buys one when it comes in stock.")
+            return
+        where = "the newest 250 products" if self.page_one_only else "the store's product list"
+        self.log(f"Auto-buy: variant {self.buy_id} isn't in {where} now. It buys one if it appears there in stock. "
+                 "If the product is on the store already, check the item in the task's settings.", "warning")
+
+    def _buy_item(self, product: dict, variant: dict) -> BuyItem:
+        return BuyItem(host=urlsplit(self.base).netloc, variant_id=self.buy_id,
+                       title=str(product.get("title") or "Untitled"), size=_variant_name(variant),
+                       url=f"{self.base}/products/{product.get('handle') or ''}?variant={self.buy_id}",
+                       image=_product_image(product),
+                       price=_money(_price(variant.get("price")), self.state.get("currency")))
+
+    def _note_buy(self, kind: str, product: dict, details: list) -> None:
+        """A change that is being alerted: is it the chosen item coming in stock?"""
+        fresh = {"new": _variants(product), "new_variant": details, "restock": details}.get(kind, [])
+        for v in fresh:
+            if str(v["id"]) == self.buy_id and v.get("available") is True:
+                self._to_buy = self._buy_item(product, v)
 
     def _diff(self, products: dict[str, dict], known: dict, complete: bool) -> list[Alert]:
         """Compare fetched products with the saved snapshots, update the snapshots and
         return the alerts to send."""
         now = now_ms()
         alerts: list[Alert] = []
+        self._to_buy = None
         for pid, product in products.items():
             changes = [(kind, details) for kind, details in _changes(known.get(pid), product)
                        if self.opts[ALERT_TOGGLES[kind]] and (kind == "new" or not self.new_only)]
             if changes and self.keywords.matches(*_haystack(product)):
                 alerts.extend(self._build_alert(kind, product, details) for kind, details in changes)
+                if self.buy_id:
+                    for kind, details in changes:
+                        self._note_buy(kind, product, details)
             known[pid] = _snapshot(product, now)
         if self.first_page_only:
             _remember_off_page(products, known)
@@ -486,6 +633,9 @@ class ShopifyMonitor(BaseMonitor):
             skipped = len(alerts) - limit
             self.log(f"{len(alerts)} changes found in one check: sent the first {limit} and skipped "
                      f"{skipped}. Raise “Max alerts per check” to see more.", "warning")
+        if self._to_buy is not None:  # even if its alert was over the limit
+            item, self._to_buy = self._to_buy, None
+            self.ctx.auto_buy(item)
 
     def _show_status(self) -> None:
         if self.new_only:

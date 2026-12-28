@@ -74,6 +74,9 @@ class FakeShopify:
             return json_response(meta)
         if parts.path == "/password":
             return html_response("<html><body>Opening soon. Enter store password</body></html>")
+        if parts.path.startswith("/products/"):  # one product: /products/<handle>.json
+            found = [p for p in self.products if parts.path == f"/products/{p['handle']}.json"]
+            return json_response({"product": found[0]}) if found else (404, {"Content-Type": "text/plain"}, b"")
         if not parts.path.endswith("products.json"):
             return 404, {"Content-Type": "text/plain"}, b"not found"
         if self.mode == "password":

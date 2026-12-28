@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .autobuy import normalize_valor_url
 from .util import read_json, valid_port, write_json
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -29,6 +30,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "remote_port": 8676,            # its port (1024-65535, not the dashboard's own port)
     "remote_tailscale_only": False, # phone access only from Tailscale addresses (100.64.0.0/10)
     "update_check": True,           # look for a new MonitorApp release on GitHub at start and once a day
+    "valor_url": "",                # http://host:port of Valor, for auto-buy once; empty = auto-buy is off
 }
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -71,6 +73,10 @@ class Storage:
         merged["remote_tailscale_only"] = merged["remote_tailscale_only"] is True
         merged["remote_port"] = valid_port(merged["remote_port"]) or DEFAULT_SETTINGS["remote_port"]
         merged["update_check"] = merged["update_check"] is not False
+        try:
+            merged["valor_url"] = normalize_valor_url(merged["valor_url"])
+        except ValueError:
+            merged["valor_url"] = ""  # auto-buy is off
         return merged
 
     # -- per-task monitor state --------------------------------------------------
