@@ -7,11 +7,11 @@ import importlib
 import logging
 import pkgutil
 
-from .base import (ALERT_KINDS, Alert, BaseMonitor, Field, MonitorContext, MonitorError, StopRequested, register,
-                   registry)
+from .base import (ALERT_KINDS, Alert, BaseMonitor, BuyItem, Field, MonitorContext, MonitorError, StopRequested,
+                   register, registry)
 
-__all__ = ["ALERT_KINDS", "Alert", "BaseMonitor", "Field", "MonitorContext", "MonitorError", "StopRequested",
-           "register", "registry", "load_plugins"]
+__all__ = ["ALERT_KINDS", "Alert", "BaseMonitor", "BuyItem", "Field", "MonitorContext", "MonitorError",
+           "StopRequested", "register", "registry", "load_plugins"]
 
 _log = logging.getLogger("monitorapp.plugins")
 _loaded = False

@@ -26,6 +26,7 @@ ALERT_KINDS = {
     "available": ("Now available", 0x2ECC71),
     "sold_out": ("Sold out", 0xE74C3C),
     "removed": ("Removed", 0x95A5A6),
+    "auto_buy": ("Auto-buy", 0x5865F2),
     "info": ("Update", 0x7289DA),
     "test": ("Test", 0x9B59B6),
 }
@@ -103,6 +104,23 @@ class Alert:
         d["kind_label"] = self.kind_label
         d["color"] = self.resolved_color
         return d
+
+
+@dataclass(frozen=True)
+class BuyItem:
+    """One exact item that just came in stock, for ``ctx.auto_buy`` (see autobuy.py)."""
+
+    host: str        # the shop's host, as in its cart links
+    variant_id: str  # digits
+    title: str = ""
+    size: str = ""
+    url: str = ""
+    image: str = ""
+    price: str = ""
+
+    @property
+    def label(self) -> str:
+        return "“" + (" – ".join(x for x in (self.title, self.size) if x) or f"variant {self.variant_id}") + "”"
 
 
 class MonitorError(Exception):

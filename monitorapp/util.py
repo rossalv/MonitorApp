@@ -102,6 +102,24 @@ def write_json(path: Path, data: Any) -> None:
             raise
 
 
+def fsync_dir(path: Path) -> None:
+    """Make a folder's new entries reach the disk. POSIX only: Windows can't open a
+    folder this way (NTFS keeps its folder entries in its journal). Some file systems
+    refuse it; the files themselves were already synced."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def scrub_surrogates(value: Any) -> Any:
     """Replace lone surrogates (``"\\ud83d"`` in a store's JSON: half an emoji) in
     every string of a parsed JSON value with U+FFFD, so the text can always be

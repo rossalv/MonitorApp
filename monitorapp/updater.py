@@ -66,7 +66,7 @@ from urllib.parse import quote, urlsplit
 
 from . import __version__
 from .engine import ApiError
-from .util import read_json, scrub_surrogates, write_json
+from .util import fsync_dir, read_json, scrub_surrogates, write_json
 
 log = logging.getLogger("monitorapp.updater")
 
@@ -890,24 +890,6 @@ def _fsync_file(path: Path) -> None:
         os.fsync(fh.fileno())
 
 
-def _fsync_dir(path: Path) -> None:
-    """Make a folder's new entries reach the disk. POSIX only: Windows can't open a
-    folder this way (NTFS keeps its folder entries in its journal). Some file systems
-    refuse it; the files themselves were already synced."""
-    if os.name == "nt":
-        return
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
 def backup_name(version: str) -> str:
     return "backup-" + (re.sub(r"[^0-9A-Za-z._-]", "_", version)[:40] or "old")
 
@@ -954,7 +936,7 @@ def make_backup(plan: Plan, app_root: Path, updates_dir: Path, old_version: str,
                                             "replaced": replaced, "deleted": deleted, "added": plan.added,
                                             "dirs_added": plan.dirs_added})  # synced by write_json
         for folder in sorted(folders, key=lambda f: len(f.parts), reverse=True) + [updates_dir]:
-            _fsync_dir(folder)
+            fsync_dir(folder)
     except OSError as exc:
         shutil.rmtree(backup, ignore_errors=True)
         raise UpdateError(f"Couldn't make a backup of the current version: {exc.strerror or exc}") from None
