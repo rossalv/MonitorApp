@@ -25,7 +25,6 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from collections import OrderedDict
 from typing import Any, Callable
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
@@ -43,8 +42,6 @@ except Exception:  # pragma: no cover - depends on the machine
     _cr = None
     _CURL_ERRORS = ()
     HAVE_CURL_CFFI = False
-
-MAX_SESSIONS = 100  # open curl_cffi sessions per task (one per proxy); the least recently used goes first
 
 CHROME_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
@@ -176,10 +173,11 @@ def _with_params(url: str, params: dict | None) -> str:
 
 
 class HttpClient:
-    """One per task. Keeps cookies between requests like a browser tab.
+    """One per task. Without proxies it keeps cookies between requests like a browser tab.
 
-    Every proxy gets its own cookies and connections, so a store sees several separate
-    visitors. The same cookies from changing IPs look like a bot: Shopify answers 403."""
+    Through a proxy every request is a new visitor: no cookies, new connection. Shopify answers
+    403 (a bot check) when one visitor's cookies come from several IPs, and also when a proxy's
+    IP keeps the same cookies and connection for a few minutes."""
 
     def __init__(self, *, rotator: ProxyRotator | None = None, prefer: str = "auto",
                  impersonate: str = "chrome", timeout: float = 20.0,
@@ -193,8 +191,8 @@ class HttpClient:
             self._log("warning", "curl_cffi is not installed; using plain Python HTTP. "
                                  f"Install it with: {INSTALL_CURL_CFFI}")
         self.backend = "curl_cffi" if use_curl else "urllib"
-        self._sessions: OrderedDict[Proxy | None, Any] = OrderedDict()
-        self._cookies: dict[Proxy | None, http.cookiejar.CookieJar] = {}
+        self._session = None
+        self._cookies = http.cookiejar.CookieJar()
         self._openers: dict[str, urllib.request.OpenerDirector] = {}
         self.last_proxy: Proxy | None = None
 
@@ -229,32 +227,27 @@ class HttpClient:
         return resp
 
     def close(self) -> None:
-        while self._sessions:
-            self._close_oldest_session()
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+            self._session = None
 
     @property
     def proxy_label(self) -> str:
         return self.last_proxy.masked if self.last_proxy else "localhost"
 
     # -- curl_cffi backend -------------------------------------------------------
-    def _session_for(self, proxy: Proxy | None):
-        session = self._sessions.get(proxy)
-        if session is None:
-            while len(self._sessions) >= MAX_SESSIONS:
-                self._close_oldest_session()
-            session = self._sessions[proxy] = _cr.Session(impersonate=self.impersonate)
-        self._sessions.move_to_end(proxy)
-        return session
-
-    def _close_oldest_session(self) -> None:
-        _, session = self._sessions.popitem(last=False)
-        try:
-            session.close()
-        except Exception:
-            pass
-
     def _curl(self, method, url, headers, json, data, timeout, allow_redirects, proxy) -> Response:
-        session = self._session_for(proxy)
+        if proxy is not None:
+            with _cr.Session(impersonate=self.impersonate) as session:
+                return self._curl_send(session, method, url, headers, json, data, timeout, allow_redirects, proxy)
+        if self._session is None:
+            self._session = _cr.Session(impersonate=self.impersonate)
+        return self._curl_send(self._session, method, url, headers, json, data, timeout, allow_redirects, None)
+
+    def _curl_send(self, session, method, url, headers, json, data, timeout, allow_redirects, proxy) -> Response:
         start = time.perf_counter()
         for _ in range(MAX_REDIRECTS + 1):
             try:
@@ -281,18 +274,19 @@ class HttpClient:
     # -- urllib backend ----------------------------------------------------------
     def _opener(self, proxy: Proxy | None, allow_redirects: bool = True) -> urllib.request.OpenerDirector:
         key = f"{proxy.url if proxy else ''}|{allow_redirects}"
-        opener = self._openers.get(key)
+        opener = self._openers.get(key) if proxy is None else None
         if opener is None:
             if proxy is not None and proxy.scheme not in ("http", "https"):
                 raise NetworkError(f"{proxy.scheme} proxies need curl_cffi (install it with: {INSTALL_CURL_CFFI})")
             handlers: list = [urllib.request.HTTPCookieProcessor(
-                self._cookies.setdefault(proxy, http.cookiejar.CookieJar()))]
+                self._cookies if proxy is None else http.cookiejar.CookieJar())]
             handlers.append(urllib.request.ProxyHandler(
                 {"http": proxy.url, "https": proxy.url} if proxy else {}))
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
             handlers.append(_Redirects(follow=allow_redirects))
             opener = urllib.request.build_opener(*handlers)
-            self._openers[key] = opener
+            if proxy is None:
+                self._openers[key] = opener
         return opener
 
     def _urllib(self, method, url, headers, json, data, timeout, proxy, allow_redirects=True) -> Response:

@@ -79,7 +79,8 @@ That's all: the module is auto-imported and the UI builds the form from `fields`
   120 s; without proxies, 429s since the last good check wait at least 30, 60, then
   120 s, or the store's Retry-After if longer) and, with proxies, rotates to
   the next proxy instead of waiting. Any other exception is logged as a bug with its location.
-* `self.http`: per-task `HttpClient` with cookies (separate for each proxy), the task's proxy list (rotated per
+* `self.http`: per-task `HttpClient` with cookies (none through a proxy: every
+  proxied request is a new visitor), the task's proxy list (rotated per
   request, failing proxies benched 30-60 s) and the user's chosen backend.
   `get(url, params=, headers=, timeout=)` / `post(...)` return a `Response`
   (`status`, `headers` lower-cased, `text`, `content`, `json()`, `url`, `elapsed_ms`,
